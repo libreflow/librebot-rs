@@ -1,7 +1,20 @@
 //! Monde : réception des chunks (palets compacts) et interrogation des blocs.
+//!
+//! # Lazy loading des sections
+//! Les sections d'un chunk arrivent sous forme d'octets bruts (paletted compact)
+//! dans le paquet `map_chunk`. Au lieu de tout décoder à la réception (24
+//! sections × ~4 Ko par chunk, la plupart de l'air), on ne retient que les
+//! **octets bruts** (~2 Ko, 2 octets pour une section d'air uniforme) et on
+//! décode une section en `Paletted` uniquement au **premier accès** à un bloc.
+//! Les sections décodées vivent dans un **cache LRU borné** (384 sections) :
+//! au-delà, la moins récemment utilisée est simplement lâchée — les octets
+//! bruts restant la source de vérité, aucune ré-écriture n'est nécessaire.
+//! `set_block_state` matérialise la section, la ré-encode en brut (15 bits
+//! directs) et met le cache à jour : le brut reste toujours à jour.
 
 use crate::blocks_gen;
-use crate::protocol::{decode_varint, Body};
+use crate::protocol::{decode_varint, write_varint, Body};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 pub const MIN_Y: i32 = -64;
@@ -9,7 +22,11 @@ pub const WORLD_HEIGHT: i32 = 384;
 pub const SECTION_COUNT: usize = 24;
 const SECTION_VOLUME: usize = 16 * 16 * 16;
 
+/// Nombre maximal de sections décodées conservées en mémoire (~384 × 4 Ko ≈ 1,5 Mo).
+pub const DECODED_CACHE_CAP: usize = 384;
+
 /// Conteneur paletted d'une section (blocs ou biomes).
+#[derive(Clone)]
 pub struct Paletted {
     palette: Vec<u32>,
     single: Option<u32>,
@@ -49,8 +66,73 @@ impl Paletted {
     }
 }
 
+/// Chunk en mémoire : uniquement les octets bruts des sections "blocks"
+/// (les biomes sont ignorés). Le décodage est fait à la demande (voir `World`).
 pub struct Chunk {
-    pub sections: Vec<Paletted>,
+    /// Octets exacts du paletted "blocks" de chaque section (24 entrées).
+    pub raw_sections: Vec<Vec<u8>>,
+    /// Somme des tailles de `raw_sections` (pour les stats mémoire).
+    pub raw_bytes: usize,
+}
+
+/// Cache LRU des sections décodées, indexé par (chunk_x, chunk_z, section).
+/// Politique : stamp monotonique ; à l'insertion au-delà du plafond, on
+/// expulse l'entrée au stamp minimal. Pas de ré-écriture : le brut du chunk
+/// fait foi, on peut donc lâcher une entrée décodée sans risque.
+#[derive(Default)]
+struct LruCache {
+    map: HashMap<(i32, i32, usize), (Paletted, u64)>,
+    stamp: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl LruCache {
+    fn get(&mut self, key: &(i32, i32, usize)) -> Option<&Paletted> {
+        self.stamp += 1;
+        match self.map.get_mut(key) {
+            Some((p, s)) => {
+                *s = self.stamp;
+                self.hits += 1;
+                Some(p)
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn insert(&mut self, key: (i32, i32, usize), p: Paletted) {
+        self.stamp += 1;
+        if !self.map.contains_key(&key) && self.map.len() >= DECODED_CACHE_CAP {
+            if let Some(&k) = self.map.iter().min_by_key(|(_, (_, s))| *s).map(|(k, _)| k) {
+                self.map.remove(&k);
+                self.evictions += 1;
+            }
+        }
+        self.map.insert(key, (p, self.stamp));
+    }
+
+    /// Supprime toutes les sections décodées d'un chunk (unload / remplacement).
+    fn remove_chunk(&mut self, cx: i32, cz: i32) {
+        self.map.retain(|k, _| !(k.0 == cx && k.1 == cz));
+    }
+}
+
+/// Statistiques du lazy loading (pour les logs et les métriques).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LazyStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    /// Sections effectivement décodées depuis les octets bruts.
+    pub decodes: u64,
+    pub evictions: u64,
+    /// Sections décodées actuellement en cache.
+    pub cached_sections: usize,
+    /// Octets bruts retenus pour tous les chunks chargés.
+    pub raw_bytes: usize,
 }
 
 /// Indexation Y-major comme vanilla : (y & 15) * 256 + (z & 15) * 16 + (x & 15).
@@ -61,6 +143,10 @@ fn section_index(x: i32, y: i32, z: i32) -> usize {
 #[derive(Default)]
 pub struct World {
     chunks: HashMap<(i32, i32), Chunk>,
+    /// Cache LRU des sections décodées (RefCell : `block_state(&self)` décode
+    /// paresseusement sans casser l'API existante ; le bot est mono-tâche).
+    decoded: RefCell<LruCache>,
+    decodes: Cell<u64>,
 }
 
 impl World {
@@ -77,7 +163,21 @@ impl World {
         self.chunks.contains_key(&(cx, cz))
     }
 
+    /// Stats du lazy loading (hits/misses/décodes/évictions + mémoire brute).
+    pub fn lazy_stats(&self) -> LazyStats {
+        let c = self.decoded.borrow();
+        LazyStats {
+            cache_hits: c.hits,
+            cache_misses: c.misses,
+            decodes: self.decodes.get(),
+            evictions: c.evictions,
+            cached_sections: c.map.len(),
+            raw_bytes: self.chunks.values().map(|c| c.raw_bytes).sum(),
+        }
+    }
+
     /// Paquet `map_chunk` (0x2d en protocole 775).
+    /// **Lazy** : on ne décode rien, on stocke les octets bruts des sections.
     pub fn apply_map_chunk(&mut self, body: &[u8]) -> std::io::Result<()> {
         let mut b = Body(body);
         let x = b.i32();
@@ -91,15 +191,30 @@ impl World {
         }
         // chunkData : ByteArray (varint length + bytes)
         let size = b.varint().max(0) as usize;
-        let mut data = b.take(size);
-        let mut sections = Vec::with_capacity(SECTION_COUNT);
+        let data_bytes = b.take(size).0;
+        let mut data = Body(data_bytes);
+        let mut raw_sections = Vec::with_capacity(SECTION_COUNT);
+        let mut raw_bytes = 0usize;
         for _ in 0..SECTION_COUNT {
             let _block_count = data.u16();
-            let blocks = read_paletted(&mut data, SECTION_VOLUME)?;
-            let _biomes = read_paletted(&mut data, 64)?;
-            sections.push(blocks);
+            // Section "blocks" : on saute en calculant juste son empreinte octets.
+            let off0 = data_bytes.len() - data.rest().len();
+            skip_paletted(&mut data, SECTION_VOLUME)?;
+            let off1 = data_bytes.len() - data.rest().len();
+            raw_sections.push(data_bytes[off0..off1].to_vec());
+            raw_bytes += off1 - off0;
+            // Section "biomes" : ignorée (on avance juste le curseur).
+            skip_paletted(&mut data, 64)?;
         }
-        self.chunks.insert((x, z), Chunk { sections });
+        // Le chunk est remplacé : purger ses éventuelles sections décodées.
+        self.decoded.borrow_mut().remove_chunk(x, z);
+        self.chunks.insert(
+            (x, z),
+            Chunk {
+                raw_sections,
+                raw_bytes,
+            },
+        );
         // Le reste (blockEntities, masques de lumière, skyLight, blockLight) est ignoré
         Ok(())
     }
@@ -110,17 +225,47 @@ impl World {
         let z = b.i32();
         let x = b.i32();
         self.chunks.remove(&(x, z));
+        self.decoded.borrow_mut().remove_chunk(x, z);
+    }
+
+    /// Décode une section depuis le cache ou les octets bruts (et la met en cache).
+    /// Retourne une copie propre (utilisé par les mutations, plus rares).
+    fn decode_section_owned(&self, key: (i32, i32, usize)) -> Option<Paletted> {
+        {
+            let mut c = self.decoded.borrow_mut();
+            if let Some(p) = c.get(&key) {
+                return Some(p.clone());
+            }
+        }
+        let (cx, cz, s) = key;
+        let raw = self.chunks.get(&(cx, cz))?.raw_sections.get(s)?;
+        let p = decode_paletted(raw, SECTION_VOLUME).ok()?;
+        self.decodes.set(self.decodes.get() + 1);
+        self.decoded.borrow_mut().insert(key, p.clone());
+        Some(p)
     }
 
     /// ID d'état du bloc aux coordonnées monde. `None` si chunk non chargé ou hors monde.
+    /// **Lazy** : décode la section au premier accès, puis servi par le cache LRU.
     pub fn block_state(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         if !(MIN_Y..MIN_Y + WORLD_HEIGHT).contains(&y) {
             return None;
         }
-        let chunk = self.chunks.get(&(x >> 4, z >> 4))?;
-        let local_y = (y - MIN_Y) >> 4;
-        let section = chunk.sections.get(local_y as usize)?;
-        Some(section.get(section_index(x, y, z), SECTION_VOLUME))
+        let key = (x >> 4, z >> 4, ((y - MIN_Y) >> 4) as usize);
+        let idx = section_index(x, y, z);
+        {
+            let mut c = self.decoded.borrow_mut();
+            if let Some(p) = c.get(&key) {
+                return Some(p.get(idx, SECTION_VOLUME));
+            }
+        }
+        let (cx, cz, s) = key;
+        let raw = self.chunks.get(&(cx, cz))?.raw_sections.get(s)?;
+        let p = decode_paletted(raw, SECTION_VOLUME).ok()?;
+        let v = p.get(idx, SECTION_VOLUME);
+        self.decodes.set(self.decodes.get() + 1);
+        self.decoded.borrow_mut().insert(key, p);
+        Some(v)
     }
 
     pub fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -182,42 +327,75 @@ impl World {
     }
 
     /// Remplace l'état d'un bloc (paquet `block_change` et pose future).
-    /// La section est reconstruite en stockage direct 15 bits.
+    /// La section est matérialisée puis reconstruite en stockage direct 15 bits,
+    /// ré-encodée en octets bruts (source de vérité) et remise dans le cache.
     pub fn set_block_state(&mut self, x: i32, y: i32, z: i32, state: u32) -> bool {
         if !(MIN_Y..MIN_Y + WORLD_HEIGHT).contains(&y) {
             return false;
         }
-        let Some(chunk) = self.chunks.get_mut(&(x >> 4, z >> 4)) else {
+        let key = (x >> 4, z >> 4, ((y - MIN_Y) >> 4) as usize);
+        let idx = section_index(x, y, z);
+        let Some(old_p) = self.decode_section_owned(key) else {
             return false;
         };
-        let local_y = ((y - MIN_Y) >> 4) as usize;
-        let idx = section_index(x, y, z);
-        let old = chunk.sections[local_y].get(idx, SECTION_VOLUME);
-        if old == state {
+        if old_p.get(idx, SECTION_VOLUME) == state {
             return true;
         }
         let bits = 15u32;
-        let epl = 64 / bits as usize;
+        let epl = (64 / bits) as usize;
         let mut data = vec![0u64; SECTION_VOLUME.div_ceil(epl)];
         for i in 0..SECTION_VOLUME {
             let v = if i == idx {
                 state
             } else {
-                chunk.sections[local_y].get(i, SECTION_VOLUME)
+                old_p.get(i, SECTION_VOLUME)
             } as u64;
             data[i / epl] |= v << ((i % epl) * bits as usize);
         }
-        chunk.sections[local_y] = Paletted {
+        let new_p = Paletted {
             palette: Vec::new(),
             single: None,
             data,
             bits,
         };
+        self.decoded.borrow_mut().insert(key, new_p.clone());
+        if let Some(chunk) = self.chunks.get_mut(&(key.0, key.1)) {
+            let enc = encode_paletted(&new_p, SECTION_VOLUME);
+            let old_len = chunk.raw_sections.get(key.2).map_or(0, |s| s.len());
+            chunk.raw_bytes = chunk.raw_bytes + enc.len() - old_len;
+            if let Some(slot) = chunk.raw_sections.get_mut(key.2) {
+                *slot = enc;
+            }
+        }
         true
     }
 }
 
-fn read_paletted(b: &mut Body, count: usize) -> std::io::Result<Paletted> {
+/// Avance le curseur sur un conteneur paletted SANS rien allouer/décoder.
+/// Retourne la même erreur que `decode_paletted` sur bits invalide.
+fn skip_paletted(b: &mut Body, count: usize) -> std::io::Result<()> {
+    let bits = b.u8() as u32;
+    if bits == 0 {
+        b.varint();
+        return Ok(());
+    }
+    let max_palette_bits: u32 = if count == SECTION_VOLUME { 8 } else { 3 };
+    if bits <= max_palette_bits {
+        let n = b.varint().max(0) as usize;
+        for _ in 0..n {
+            b.varint();
+        }
+    }
+    let epl = if bits >= 64 { 1 } else { 64 / bits as usize };
+    let longs = count.div_ceil(epl.max(1));
+    b.take(longs * 8);
+    Ok(())
+}
+
+/// Décode un conteneur paletted depuis ses octets bruts (lazy : appelé au
+/// premier accès à une section, pas à la réception du chunk).
+fn decode_paletted(raw: &[u8], count: usize) -> std::io::Result<Paletted> {
+    let mut b = Body(raw);
     let bits = b.u8() as u32;
     if bits == 0 {
         return Ok(Paletted {
@@ -232,7 +410,7 @@ fn read_paletted(b: &mut Body, count: usize) -> std::io::Result<Paletted> {
     let max_palette_bits: u32 = if count == SECTION_VOLUME { 8 } else { 3 };
     let mut palette = Vec::new();
     if bits <= max_palette_bits {
-        let n = b.varint() as usize;
+        let n = b.varint().max(0) as usize;
         for _ in 0..n {
             palette.push(b.varint() as u32);
         }
@@ -255,6 +433,29 @@ fn read_paletted(b: &mut Body, count: usize) -> std::io::Result<Paletted> {
         data,
         bits,
     })
+}
+
+/// Ré-encode une section décodée en octets bruts (format fil du protocole) :
+/// utilisé par `set_block_state` pour garder la source de vérité (le brut) à jour.
+fn encode_paletted(p: &Paletted, count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(v) = p.single {
+        out.push(0);
+        write_varint(v as i32, &mut out);
+        return out;
+    }
+    out.push(p.bits.min(255) as u8);
+    let max_palette_bits: u32 = if count == SECTION_VOLUME { 8 } else { 3 };
+    if p.bits <= max_palette_bits {
+        write_varint(p.palette.len() as i32, &mut out);
+        for v in &p.palette {
+            write_varint(*v as i32, &mut out);
+        }
+    }
+    for long in &p.data {
+        out.extend_from_slice(&(*long as i64).to_be_bytes());
+    }
+    out
 }
 
 /// Utilitaire : décode un VarInt au début de `buf` (exposé pour les tests).
@@ -474,5 +675,155 @@ mod tests {
         assert_eq!(w.find_block_named(0, MIN_Y, 0, 32, "bedrock"), None);
         // Hors des chunks chargés : rien
         assert_eq!(w.find_block_named(1000, MIN_Y, 1000, 64, "stone"), None);
+    }
+
+    // ---- Lazy loading ----
+
+    #[test]
+    fn lazy_aucune_section_decodee_a_la_reception() {
+        let mut w = World::new();
+        w.apply_map_chunk(&map_chunk_body(0, 0)).unwrap();
+        let st = w.lazy_stats();
+        assert_eq!(
+            st.cached_sections, 0,
+            "rien ne doit être décodé à la réception"
+        );
+        assert_eq!(st.decodes, 0);
+        assert!(st.raw_bytes > 0, "les octets bruts sont retenus");
+        // Une section d'air uniforme = 2 octets bruts (bits=0 + varint).
+        assert!(
+            st.raw_bytes < 24 * 2100,
+            "le brut doit rester compact (section air = 2 o), reçu {} o",
+            st.raw_bytes
+        );
+    }
+
+    #[test]
+    fn lazy_decode_au_premier_acces_puis_cache() {
+        let mut w = World::new();
+        w.apply_map_chunk(&map_chunk_body(0, 0)).unwrap();
+        let stone = blocks_gen::block_state_by_name("stone").unwrap();
+        // Premier accès à la section 0 : decode.
+        assert_eq!(w.block_state(0, MIN_Y, 0), Some(stone));
+        let st = w.lazy_stats();
+        assert_eq!(st.decodes, 1);
+        assert_eq!(st.cached_sections, 1);
+        assert_eq!(st.cache_misses, 1);
+        // Second accès à la même section : servi par le cache, pas de re-décode.
+        assert_eq!(w.block_state(0, MIN_Y, 0), Some(stone));
+        let st2 = w.lazy_stats();
+        assert_eq!(st2.decodes, 1, "pas de re-décode");
+        assert_eq!(st2.cache_hits, 1);
+        assert_eq!(st2.cached_sections, 1);
+        // Une autre section (air) déclenche un décodage distinct.
+        let _ = w.block_state(0, MIN_Y + 16, 0);
+        assert_eq!(w.lazy_stats().decodes, 2);
+        assert_eq!(w.lazy_stats().cached_sections, 2);
+    }
+
+    #[test]
+    fn lazy_eviction_lru_et_redecode_depuis_le_brut() {
+        let mut w = World::new();
+        // Charger assez de chunks pour dépasser le plafond du cache
+        // (DECODED_CACHE_CAP sections) : 17 chunks × 24 sections = 408 > 384.
+        for cx in 0..17i32 {
+            w.apply_map_chunk(&map_chunk_body(cx, 0)).unwrap();
+        }
+        let stone = blocks_gen::block_state_by_name("stone").unwrap();
+        // Toucher toutes les sections du chunk 0 (24 sections, dont stone en s=0).
+        for s in 0..SECTION_COUNT {
+            let _ = w.block_state(0, MIN_Y + (s as i32) * 16, 0);
+        }
+        assert_eq!(w.lazy_stats().cached_sections, 24);
+        // Remplir le cache avec les sections des chunks suivants.
+        for cx in 1..17i32 {
+            for s in 0..SECTION_COUNT {
+                let _ = w.block_state(cx * 16, MIN_Y + (s as i32) * 16, 0);
+            }
+        }
+        let st = w.lazy_stats();
+        assert!(st.evictions > 0, "le plafond doit provoquer des expulsions");
+        assert!(st.cached_sections <= DECODED_CACHE_CAP);
+        // Le chunk 0 a été expulsé : relire stone doit re-décoder depuis le brut.
+        let decodes_before = st.decodes;
+        assert_eq!(w.block_state(0, MIN_Y, 0), Some(stone));
+        assert!(
+            w.lazy_stats().decodes > decodes_before,
+            "section expulsée = re-décodage depuis les octets bruts"
+        );
+    }
+
+    #[test]
+    fn lazy_set_block_state_survit_a_l_eviction() {
+        let mut w = World::new();
+        w.apply_map_chunk(&map_chunk_body(0, 0)).unwrap();
+        let water = blocks_gen::block_state_by_name("water").unwrap();
+        assert!(w.set_block_state(0, MIN_Y + 1, 0, water));
+        // Forcer l'expulsion de la section 0 du chunk (0,0) en remplissant le
+        // cache avec les sections d'autres chunks (17 × 24 = 408 > 384).
+        for cx in 1..18i32 {
+            w.apply_map_chunk(&map_chunk_body(cx, 0)).unwrap();
+        }
+        for cx in 1..18i32 {
+            for s in 0..SECTION_COUNT {
+                let _ = w.block_state(cx * 16, MIN_Y + (s as i32) * 16, 0);
+            }
+        }
+        // La mutation doit persister via la ré-encodage en brut.
+        assert_eq!(
+            w.block_state(0, MIN_Y + 1, 0),
+            Some(water),
+            "set_block_state doit survivre à l'éviction du cache (brut ré-encodé)"
+        );
+        // Et unload purge aussi le cache des sections de CE chunk.
+        let before = w.lazy_stats().cached_sections;
+        let mut body = Vec::new();
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
+        w.apply_unload_chunk(&body);
+        assert!(w.lazy_stats().cached_sections < before);
+        assert_eq!(
+            w.block_state(0, MIN_Y + 1, 0),
+            None,
+            "chunk déchargé = None"
+        );
+    }
+
+    #[test]
+    fn encode_decode_paletted_roundtrip() {
+        // single value
+        let p = Paletted {
+            palette: Vec::new(),
+            single: Some(42),
+            data: Vec::new(),
+            bits: 0,
+        };
+        let raw = encode_paletted(&p, SECTION_VOLUME);
+        let back = decode_paletted(&raw, SECTION_VOLUME).unwrap();
+        assert_eq!(back.get(123, SECTION_VOLUME), 42);
+        // palette 4 bits
+        let p = Paletted {
+            palette: vec![0, 1, 2, 3],
+            single: None,
+            data: vec![0b0011_0001u64; SECTION_VOLUME.div_ceil(16)],
+            bits: 4,
+        };
+        let raw = encode_paletted(&p, SECTION_VOLUME);
+        let back = decode_paletted(&raw, SECTION_VOLUME).unwrap();
+        assert_eq!(back.get(0, SECTION_VOLUME), 1);
+        assert_eq!(back.get(1, SECTION_VOLUME), 3);
+        // direct 15 bits (forme produite par set_block_state)
+        let p = Paletted {
+            palette: Vec::new(),
+            single: None,
+            data: vec![7u64; SECTION_VOLUME.div_ceil(4)],
+            bits: 15,
+        };
+        let raw = encode_paletted(&p, SECTION_VOLUME);
+        let back = decode_paletted(&raw, SECTION_VOLUME).unwrap();
+        // 15 bits : 4 valeurs par long ; seules les positions shift=0 valent 7.
+        assert_eq!(back.get(0, SECTION_VOLUME), 7);
+        assert_eq!(back.get(4, SECTION_VOLUME), 7);
+        assert_eq!(back.get(1, SECTION_VOLUME), 0);
     }
 }

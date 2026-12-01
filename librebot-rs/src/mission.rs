@@ -8,20 +8,44 @@ use crate::protocol::{write_position, write_string, write_varint};
 use crate::recipes::{item_id, recipe_for};
 
 impl Bot {
-    /// Cherche un bloc par nom dans les chunks chargés, dans un rayon autour du bot.
+    /// Cherche un bloc par nom, dans un rayon autour du bot.
+    /// **Mémoire d'abord** : si une position de ce bloc a déjà été apprise
+    /// (et est toujours valide dans le monde chargé), on la renvoie sans
+    /// balayer les chunks ; sinon on balaie et on mémorise le résultat.
     /// Retourne (x, y, z) du bloc le plus proche.
-    pub fn find_block(&self, block_name: &str, radius: i32) -> Option<(i32, i32, i32)> {
+    pub fn find_block(&mut self, block_name: &str, radius: i32) -> Option<(i32, i32, i32)> {
         let p = self.pos?;
         let (bx, by, bz) = (
             p[0].floor() as i32,
             p[1].floor() as i32,
             p[2].floor() as i32,
         );
-        self.world.find_block_named(bx, by, bz, radius, block_name)
+        // 1) Mémoire : position connue la plus proche, si toujours valide.
+        if let Some(cand) = self.memory.nearest_known_block(block_name, (bx, by, bz)) {
+            let dx = (cand.0 - bx) as i64;
+            let dy = (cand.1 - by) as i64;
+            let dz = (cand.2 - bz) as i64;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            let in_reach = d2 <= (radius as i64 * 3) * (radius as i64 * 3);
+            let current = self.world.block_name(cand.0, cand.1, cand.2);
+            if in_reach && current == Some(block_name) {
+                return Some(cand);
+            }
+            if current != Some(block_name) {
+                // Le bloc n'est plus là (cassé, chunk rechargé…) : on l'oublie.
+                self.memory.forget_block(block_name, cand);
+            }
+        }
+        // 2) Balayage des chunks chargés + mémorisation du résultat.
+        let found = self.world.find_block_named(bx, by, bz, radius, block_name);
+        if let Some(pos) = found {
+            self.memory.remember_block(block_name, pos);
+        }
+        found
     }
 
     /// Cherche plusieurs noms de blocs (ex: tous les types de troncs).
-    pub fn find_block_any(&self, names: &[&str], radius: i32) -> Option<(i32, i32, i32)> {
+    pub fn find_block_any(&mut self, names: &[&str], radius: i32) -> Option<(i32, i32, i32)> {
         for name in names {
             if let Some(pos) = self.find_block(name, radius) {
                 return Some(pos);
@@ -38,6 +62,27 @@ impl Bot {
 
     /// Va vers un bloc et le mine. Retourne true si miné.
     pub async fn goto_and_dig(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let block_name = self.world.block_name(x, y, z);
+        // Apprentissage : si la mémoire connaît le meilleur outil pour ce bloc
+        // et qu'on l'a en inventaire, on le sélectionne avant de miner.
+        let best = block_name.and_then(|bn| {
+            self.memory
+                .best_tool(bn)
+                .map(|(tool, avg)| (tool.to_string(), avg))
+        });
+        if let Some((tool, _avg)) = best {
+            let id = item_id(&tool);
+            if self.inventory.find(id).is_some() {
+                self.select_hotbar_by_item(id).await;
+            }
+        }
+        // Outil réellement en main + départ du chrono (apprentissage minage).
+        let tool = self
+            .inventory
+            .held(self.selected_hotbar)
+            .map(|s| item_name(s.id))
+            .unwrap_or("hand");
+        let t0 = self.tick_count;
         // Se rapprocher si le bloc est loin
         let dist = self
             .pos
@@ -100,7 +145,17 @@ impl Bot {
             let broke = self.air_confirmed.contains(&(x, y, z));
             if !broke {
                 println!("bloc non cassé côté serveur en ({x}, {y}, {z})");
+                if let Some(bn) = block_name {
+                    self.memory.record_mining_failure(bn, tool);
+                }
                 return false;
+            }
+            // Apprentissage : durée réelle observée pour (bloc, outil) + le
+            // bloc n'existe plus, on l'oublie de la mémoire des positions.
+            if let Some(bn) = block_name {
+                let ticks = self.tick_count.saturating_sub(t0);
+                self.memory.record_mining(bn, tool, ticks);
+                self.memory.forget_block(bn, (x, y, z));
             }
             // Ramasser les drops (entités item) autour du bloc miné
             let n = self.collect_drops(8.0).await;

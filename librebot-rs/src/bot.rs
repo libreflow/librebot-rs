@@ -3,6 +3,7 @@
 
 use crate::entities::Entities;
 use crate::inventory::{window_click_body, Inventory};
+use crate::memory::Memory;
 use crate::nbt;
 use crate::path::find_path;
 use crate::protocol::Conn;
@@ -135,6 +136,15 @@ pub struct Bot {
     path: VecDeque<(f64, f64)>,
     /// Objectif (x, y, z) du chemin en cours — sert à re-pathfinder si bloqué.
     path_goal: Option<(i32, i32, i32)>,
+    /// Départ du chemin en cours (pour l'apprentissage des chemins en mémoire).
+    path_start: Option<(i32, i32, i32)>,
+    /// Waypoints (x, y, z) du chemin en cours, mémorisés si le trajet réussit.
+    path_waypoints: Vec<(i32, i32, i32)>,
+    /// Compteur global de ticks (durées réelles de minage apprises en mémoire).
+    pub tick_count: u64,
+    /// Mémoire persistante + apprentissage (blocs mémorisés, chemins appris,
+    /// efficacité des outils de minage) — persistée dans `memory.json`.
+    pub memory: Memory,
     /// Dernière position connue et compteur d'immobilité (détection de blocage).
     last_pos: [f64; 3],
     stuck_ticks: u32,
@@ -217,6 +227,10 @@ impl Bot {
                         on_ground: false,
                         path: VecDeque::new(),
                         path_goal: None,
+                        path_start: None,
+                        path_waypoints: Vec::new(),
+                        tick_count: 0,
+                        memory: Memory::load_from_file(),
                         last_pos: [0.0; 3],
                         stuck_ticks: 0,
                         mining: None,
@@ -578,7 +592,10 @@ impl Bot {
         Some(teleport_id)
     }
 
-    /// A* jusq'à un bloc cible ; le chemin est suivi dans `tick`.
+    /// A* jusqu'à un bloc cible ; le chemin est suivi dans `tick`.
+    /// **Lazy + mémoire** : si un chemin a déjà été appris pour ce
+    /// (départ → objectif) et que ses waypoints sont toujours valides
+    /// (walkable dans le monde chargé), on le réutilise sans relancer l'A*.
     pub async fn goto(&mut self, x: i32, y: i32, z: i32) -> Option<usize> {
         let p = self.pos?;
         let start = (
@@ -587,19 +604,49 @@ impl Bot {
             p[2].floor() as i32,
         );
         let goal = (x, y, z);
+        // 1) Chemin appris en mémoire (copié pour relâcher l'emprunt avant mutation).
+        let learned = self
+            .memory
+            .learned_path(start, goal)
+            .map(|pm| pm.waypoints.clone());
+        if let Some(wps) = learned {
+            // Le dernier waypoint est l'objectif lui-même (pas forcément walkable) :
+            // on ne valide que les étapes intermédiaires.
+            let valid = !wps.is_empty()
+                && wps[..wps.len().saturating_sub(1)]
+                    .iter()
+                    .all(|&(wx, wy, wz)| crate::path::walkable(&self.world, wx, wy, wz));
+            if valid {
+                self.path = wps
+                    .iter()
+                    .map(|&(wx, _wy, wz)| (wx as f64 + 0.5, wz as f64 + 0.5))
+                    .collect();
+                self.path_goal = Some(goal);
+                self.path_start = Some(start);
+                self.path_waypoints = wps;
+                return Some(self.path.len());
+            }
+            // Chemin appris devenu invalide (terrain changé / chunks déchargés).
+            self.memory.record_path_failure(start, goal);
+        }
+        // 2) A* classique sur le monde chargé.
         match find_path(&self.world, start, goal, crate::path::MAX_EXPANSIONS) {
             Some(path) => {
+                self.path_waypoints = path.clone();
                 self.path = path
                     .into_iter()
                     .map(|(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
                     .collect();
                 self.path_goal = Some(goal);
+                self.path_start = Some(start);
                 Some(self.path.len())
             }
             None => {
                 // Pas de chemin : vider l'ancien chemin pour ne pas le suivre par erreur.
                 self.path.clear();
                 self.path_goal = None;
+                self.path_start = None;
+                self.path_waypoints.clear();
                 None
             }
         }
@@ -786,11 +833,21 @@ impl Bot {
     }
 
     pub async fn tick(&mut self, dt: f64) -> std::io::Result<()> {
-        // Sauvegarde périodique des métriques (toutes les 60 s) — dans tick(),
-        // appelé aussi pendant les longues missions, pour ne rien perdre en cas
-        // de crash/kill du process.
+        self.tick_count += 1;
+        // Sauvegarde périodique des métriques + mémoire (toutes les 60 s) — dans
+        // tick(), appelé aussi pendant les longues missions, pour ne rien perdre
+        // en cas de crash/kill du process.
         if self.last_metrics_save.elapsed().as_secs() >= 60 {
             crate::metrics::save_to_file();
+            self.memory.save_to_file();
+            if debug_enabled() {
+                let ls = self.world.lazy_stats();
+                eprintln!(
+                    "[lazy] hits={} misses={} decodes={} evictions={} cache={} raw={} o | mem: {} blocs, {} chemins, {} minages",
+                    ls.cache_hits, ls.cache_misses, ls.decodes, ls.evictions, ls.cached_sections, ls.raw_bytes,
+                    self.memory.blocks.len(), self.memory.paths.len(), self.memory.mining_samples
+                );
+            }
             self.last_metrics_save = std::time::Instant::now();
         }
         let Some(p) = self.pos else { return Ok(()) };
@@ -825,6 +882,14 @@ impl Bot {
                     self.on_ground = false;
                     self.stuck_ticks = 0; // un saut en cours n'est pas un blocage
                 }
+            }
+        }
+
+        // Chemin arrivé à terme (plus aucun waypoint) : apprendre le trajet en mémoire.
+        if self.path.is_empty() {
+            if let (Some(s), Some(g)) = (self.path_start.take(), self.path_goal.take()) {
+                let wps = std::mem::take(&mut self.path_waypoints);
+                self.memory.record_path(s, g, &wps);
             }
         }
 
@@ -908,6 +973,8 @@ impl Bot {
                     .and_then(|g| find_path(&self.world, start, g, crate::path::MAX_EXPANSIONS));
                 match new_path {
                     Some(path) => {
+                        self.path_waypoints = path.clone();
+                        self.path_start = Some(start);
                         self.path = path
                             .into_iter()
                             .map(|(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
@@ -916,6 +983,8 @@ impl Bot {
                     None => {
                         self.path.clear();
                         self.path_goal = None;
+                        self.path_start = None;
+                        self.path_waypoints.clear();
                     }
                 }
             }

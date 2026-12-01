@@ -76,6 +76,12 @@ async fn session(bot: Bot) {
     });
 
     let mut bot = bot;
+    info!(
+        "mémoire chargée: {} blocs mémorisés, {} chemins appris, {} échantillons de minage",
+        bot.memory.blocks.len(),
+        bot.memory.paths.len(),
+        bot.memory.mining_samples
+    );
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Watchdog réseau : instant du dernier paquet reçu. Si le serveur reste
@@ -152,4 +158,7 @@ async fn session(bot: Bot) {
             }
         }
     }
+    // Fin de session (déconnexion, erreur, watchdog) : persister la mémoire
+    // apprise (blocs, chemins, outils de minage) dans memory.json.
+    bot.memory.save_to_file();
 }
