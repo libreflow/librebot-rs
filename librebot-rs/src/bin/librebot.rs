@@ -27,7 +27,12 @@ async fn main() {
             _ => {}
         }
     }
-    let cfg_path = PathBuf::from("config.json");
+    // config.json lu à côté de l'exécutable (et non relatif au CWD) : le bot
+    // trouve sa configuration quel que soit le répertoire de lancement.
+    let cfg_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("config.json")))
+        .unwrap_or_else(|| PathBuf::from("config.json"));
     let cfg = Config::load(&cfg_path, host.as_deref(), port, username.as_deref());
 
     info!(

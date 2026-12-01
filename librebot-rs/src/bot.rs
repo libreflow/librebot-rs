@@ -10,8 +10,8 @@ use crate::protocol::Conn;
 use crate::protocol::ReadOutcome::{Eof, Packet};
 use crate::protocol::{offline_uuid, write_string, Body, MC_VERSION, PROTOCOL_VERSION};
 use crate::world::World;
-use std::collections::VecDeque;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 
 pub(crate) mod ids {
@@ -160,7 +160,11 @@ pub struct Bot {
     /// Compteur de chunks dans le batch en cours.
     pub(crate) chunks_in_batch: i32,
     /// Blocs passés à l'air par le serveur (block_change confirmé) — preuve de casse.
-    pub air_confirmed: std::collections::HashSet<(i32, i32, i32)>,
+    /// Borné (purge au-delà de MAX_AIR_CONFIRMED, vidage périodique dans tick).
+    pub air_confirmed: HashSet<(i32, i32, i32)>,
+    /// Ids de drops déjà tentés sans succès : exclus de `collect_drops` pour ne pas
+    /// re-tenter indéfiniment le même drop inaccessible.
+    pub(crate) failed_drops: HashSet<i32>,
     /// Vie courante (set_health 0x5d) ; 0 = mort.
     pub health: f32,
     /// true tant que l'écran de mort est affiché (respawn pas encore reçu).
@@ -239,11 +243,11 @@ impl Bot {
                         recipes: Vec::new(),
                         open_window_id: None,
                         chunks_in_batch: 0,
-                        air_confirmed: std::collections::HashSet::new(),
+                        air_confirmed: HashSet::new(),
                         health: 20.0,
                         dead: false,
-                        last_metrics_save: std::time::Instant::now()
-                            - std::time::Duration::from_secs(30),
+                        failed_drops: HashSet::new(),
+                        last_metrics_save: fresh_save_instant(Instant::now()),
                     };
                     bot.configuration().await?;
                     return Ok(bot);
@@ -397,7 +401,7 @@ impl Bot {
                         let z = cz * 16 + ((idx >> 4) & 15);
                         self.world.set_block_state(x, y, z, state);
                         if crate::blocks_gen::block_name(state) == "air" {
-                            self.air_confirmed.insert((x, y, z));
+                            air_confirmed_insert(&mut self.air_confirmed, (x, y, z));
                         }
                     }
                 }
@@ -407,7 +411,7 @@ impl Bot {
                     let state = b.varint() as u32;
                     self.world.set_block_state(x, y, z, state);
                     if crate::blocks_gen::block_name(state) == "air" {
-                        self.air_confirmed.insert((x, y, z));
+                        air_confirmed_insert(&mut self.air_confirmed, (x, y, z));
                     }
                 }
                 Packet(ids::play_c::WINDOW_ITEMS, body) => {
@@ -505,19 +509,9 @@ impl Bot {
     }
 
     /// declare_recipes (0x77) : compte, puis par recette { nom, type, données typées }.
+    /// Seules les recettes entièrement décodables sont enregistrées (index = recipeId).
     fn declare_recipes(&mut self, body: &[u8]) {
-        let mut b = Body(body);
-        let n = b.varint().max(0) as usize;
-        for _ in 0..n {
-            let name = b.string();
-            let rtype = b.varint();
-            if !skip_recipe_data(&mut b, rtype) {
-                eprintln!("[recipes] type {} non supporté à {}", rtype, name);
-                self.recipes.push(name);
-                break;
-            }
-            self.recipes.push(name);
-        }
+        self.recipes = parse_declared_recipe_names(body);
         if debug_enabled() {
             eprintln!("[recipes] {} recettes déclarées", self.recipes.len());
         }
@@ -632,6 +626,14 @@ impl Bot {
         // 2) A* classique sur le monde chargé.
         match find_path(&self.world, start, goal, crate::path::MAX_EXPANSIONS) {
             Some(path) => {
+                if path.is_empty() {
+                    // start == goal : trajet de longueur 0, rien à suivre ni à apprendre.
+                    self.path.clear();
+                    self.path_goal = None;
+                    self.path_start = None;
+                    self.path_waypoints.clear();
+                    return Some(0);
+                }
                 self.path = path
                     .iter()
                     .map(|&(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
@@ -659,6 +661,17 @@ impl Bot {
     /// Drop d'item (entité `minecraft:item`) le plus proche, dans un rayon donné.
     pub fn nearest_drop(&self, radius: f64) -> Option<(i32, [f64; 3])> {
         self.pos.and_then(|p| self.entities.nearest_item(p, radius))
+    }
+
+    /// Drop le plus proche en excluant ceux déjà tentés sans succès (`failed_drops`).
+    fn nearest_drop_excluding(&self, radius: f64) -> Option<(i32, [f64; 3])> {
+        let p = self.pos?;
+        nearest_drop_from(
+            &self.entities.item_positions(),
+            p,
+            radius,
+            &self.failed_drops,
+        )
     }
 
     /// Ramasse les drops d'items à proximité : se rend sur chaque entité `item`
@@ -697,7 +710,9 @@ impl Bot {
         }
         let mut got = 0;
         for _ in 0..10 {
-            let Some((id, pos)) = self.nearest_drop(radius) else {
+            // On exclut les drops déjà tentés sans succès : sinon le drop le plus
+            // proche inaccessible serait re-tenté à chaque itération.
+            let Some((id, pos)) = self.nearest_drop_excluding(radius) else {
                 break;
             };
             if dbg {
@@ -712,7 +727,9 @@ impl Bot {
                 pos[2].floor() as i32,
             );
             if self.goto(tx, ty, tz).await.is_none() {
-                continue; // drop inaccessible : on essaie le suivant
+                // Drop inaccessible : on l'exclut pour ne pas le re-tenter indéfiniment.
+                self.failed_drops.insert(id);
+                continue; // on essaie le suivant
             }
             let mut picked = false;
             for _ in 0..100 {
@@ -728,6 +745,7 @@ impl Bot {
             if picked {
                 got += 1;
             } else {
+                self.failed_drops.insert(id);
                 break;
             }
         }
@@ -747,11 +765,21 @@ impl Bot {
         crate::protocol::write_varint(seq, &mut b);
         self.conn.send(ids::play_s::BLOCK_DIG, &b).await.ok()?;
         let held = self.inventory.held(self.selected_hotbar).map(|s| s.id);
+        let name = crate::blocks_gen::block_name(state);
+        // L'outil en main convient-il au bloc ? 1) meilleur outil appris en mémoire
+        // pour ce bloc, 2) sinon classe d'outil par bloc (log→hache, terre→pelle,
+        // pierre/minerai→pioche) — et non plus seulement "contient pickaxe".
         let tool_ok = held
-            .map(|id| crate::items_gen::item_name(id).contains("pickaxe"))
+            .map(|id| {
+                let held_name = crate::items_gen::item_name(id);
+                if let Some((best, _avg)) = self.memory.best_tool(name) {
+                    held_name == best
+                } else {
+                    tool_class_ok(held_name, name)
+                }
+            })
             .unwrap_or(false);
         let total = crate::blocks_gen::break_time_secs_with(state, tool_ok);
-        let name = crate::blocks_gen::block_name(state);
         self.mining = Some((x, y, z, total, seq, name, 0));
         Some(total)
     }
@@ -840,6 +868,9 @@ impl Bot {
         if self.last_metrics_save.elapsed().as_secs() >= 60 {
             crate::metrics::save_to_file();
             self.memory.save_to_file();
+            // Purge périodique des confirmations de casse (elles sont consommées
+            // en quelques ticks ; évite une croissance sans fin du HashSet).
+            self.air_confirmed.clear();
             if debug_enabled() {
                 let ls = self.world.lazy_stats();
                 eprintln!(
@@ -886,10 +917,13 @@ impl Bot {
         }
 
         // Chemin arrivé à terme (plus aucun waypoint) : apprendre le trajet en mémoire.
+        // Un trajet de longueur 0 (start == goal, chemin vide) n'apprend rien.
         if self.path.is_empty() {
             if let (Some(s), Some(g)) = (self.path_start.take(), self.path_goal.take()) {
-                let wps = std::mem::take(&mut self.path_waypoints);
-                self.memory.record_path(s, g, &wps);
+                if s != g {
+                    let wps = std::mem::take(&mut self.path_waypoints);
+                    self.memory.record_path(s, g, &wps);
+                }
             }
         }
 
@@ -1069,6 +1103,159 @@ fn debug_enabled() -> bool {
     *DBG.get_or_init(|| std::env::var_os("LIBREBOT_DEBUG").is_some())
 }
 
+/// Instant initial de `last_metrics_save` : 30 s dans le passé, SANS panique si
+/// l'uptime du process est < 30 s (Instant::now() - 30s underflow → checked_sub).
+fn fresh_save_instant(now: Instant) -> Instant {
+    now.checked_sub(Duration::from_secs(30)).unwrap_or(now)
+}
+
+/// Plafond de `air_confirmed` : au-delà, on purge entièrement (les entrées sont
+/// consommées en quelques ticks, garder les vieilles positions ne sert à rien).
+const MAX_AIR_CONFIRMED: usize = 4096;
+
+/// Insère une position confirmée à l'air, avec purge si le plafond est atteint.
+fn air_confirmed_insert(set: &mut HashSet<(i32, i32, i32)>, pos: (i32, i32, i32)) {
+    if set.len() >= MAX_AIR_CONFIRMED {
+        set.clear();
+    }
+    set.insert(pos);
+}
+
+/// Drop d'item le plus proche de `from` dans `radius`, en excluant les ids déjà
+/// tentés sans succès (`excluded`) — sinon on re-tente indéfiniment le même drop.
+fn nearest_drop_from(
+    candidates: &[(i32, [f64; 3])],
+    from: [f64; 3],
+    radius: f64,
+    excluded: &HashSet<i32>,
+) -> Option<(i32, [f64; 3])> {
+    let dist2 = |p: [f64; 3]| {
+        (p[0] - from[0]).powi(2) + (p[1] - from[1]).powi(2) + (p[2] - from[2]).powi(2)
+    };
+    candidates
+        .iter()
+        .filter(|(id, _)| !excluded.contains(id))
+        .filter(|(_, p)| dist2(*p) <= radius * radius)
+        .min_by(|(_, a), (_, b)| {
+            dist2(*a)
+                .partial_cmp(&dist2(*b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied()
+}
+
+/// Noms des recettes d'un paquet `declare_recipes` qu'on a pu décoder entièrement.
+/// Une recette dont les données sont illisibles n'est PAS enregistrée (sinon les
+/// index ne correspondraient plus aux recipeId du serveur) et on s'arrête là.
+fn parse_declared_recipe_names(body: &[u8]) -> Vec<String> {
+    let mut b = Body(body);
+    let n = b.varint().max(0) as usize;
+    let mut names = Vec::new();
+    for _ in 0..n {
+        let name = b.string();
+        let rtype = b.varint();
+        if skip_recipe_data(&mut b, rtype) {
+            names.push(name);
+        } else {
+            eprintln!(
+                "[recipes] type {} non supporté à {} — recette ignorée",
+                rtype, name
+            );
+            break;
+        }
+    }
+    names
+}
+
+/// Classe d'outil adaptée à un bloc (pour estimer le temps de casse dans `dig`) :
+/// hache pour le bois, pelle pour la terre/sable, pioche pour la pierre/minerais.
+/// Retourne true si l'outil tenu (`held_name`, ex: "iron_axe") convient au bloc.
+/// Sans classe spécifique (verre, feuilles…), tout outil convient.
+fn tool_class_ok(held_name: &str, block_name: &str) -> bool {
+    let class: Option<&str> = if block_name.ends_with("_log")
+        || block_name.ends_with("_wood")
+        || block_name.ends_with("_stem")
+        || block_name.ends_with("_hyphae")
+        || matches!(
+            block_name,
+            "crafting_table"
+                | "chest"
+                | "trapped_chest"
+                | "barrel"
+                | "bookshelf"
+                | "note_block"
+                | "jukebox"
+                | "smithing_table"
+                | "fletching_table"
+                | "cartography_table"
+                | "loom"
+                | "composter"
+                | "ladder"
+        ) {
+        Some("axe")
+    } else if matches!(
+        block_name,
+        "dirt"
+            | "grass_block"
+            | "sand"
+            | "red_sand"
+            | "gravel"
+            | "clay"
+            | "mud"
+            | "muddy_mangrove_roots"
+            | "soul_sand"
+            | "soul_soil"
+            | "snow"
+            | "snow_block"
+            | "mycelium"
+            | "podzol"
+            | "dirt_path"
+            | "farmland"
+    ) {
+        Some("shovel")
+    } else if block_name.contains("ore")
+        || matches!(
+            block_name,
+            "stone"
+                | "cobblestone"
+                | "deepslate"
+                | "andesite"
+                | "diorite"
+                | "granite"
+                | "tuff"
+                | "bedrock"
+                | "obsidian"
+                | "crying_obsidian"
+                | "netherrack"
+                | "basalt"
+                | "blackstone"
+                | "end_stone"
+                | "end_stone_bricks"
+                | "quartz_block"
+                | "purpur_block"
+                | "stone_bricks"
+                | "deepslate_bricks"
+                | "nether_bricks"
+                | "bricks"
+                | "furnace"
+                | "blast_furnace"
+                | "smoker"
+                | "anvil"
+        )
+        || block_name.ends_with("_bricks")
+    {
+        Some("pickaxe")
+    } else {
+        None
+    };
+    match class {
+        // Comparaison par partie ("iron_axe" contient "axe") : "pickaxe" ne contient
+        // PAS "axe" comme partie, donc une pioche ne convient pas pour du bois.
+        Some(c) => held_name.split('_').any(|part| part == c),
+        None => true,
+    }
+}
+
 /// Saute les données d'une recette declare_recipes selon son type (protocole 767).
 /// Retourne false si le type (ou un ingrédient) est indécodable.
 fn skip_recipe_data(b: &mut Body, rtype: i32) -> bool {
@@ -1185,4 +1372,114 @@ fn chat_reason(body: &[u8]) -> String {
     }
     // Dernier recours : hex dump
     format!("<raison illisible: {} octets>", body.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{write_string, write_varint};
+
+    #[test]
+    fn fresh_save_instant_sans_panic() {
+        // L'uptime du process de test peut être < 30 s : checked_sub doit rendre
+        // `now` au lieu de paniquer (l'ancien `now - 30s` underflow).
+        let now = Instant::now();
+        let v = fresh_save_instant(now);
+        assert!(v <= now);
+        match now.checked_duration_since(v) {
+            Some(d) => assert!(d == Duration::ZERO || d == Duration::from_secs(30)),
+            None => panic!("fresh_save_instant ne doit pas dépasser now"),
+        }
+    }
+
+    #[test]
+    fn air_confirmed_taille_bornee() {
+        let mut s = HashSet::new();
+        for i in 0..(MAX_AIR_CONFIRMED as i32 + 500) {
+            air_confirmed_insert(&mut s, (i, 0, 0));
+        }
+        assert!(s.len() <= MAX_AIR_CONFIRMED, "purge au plafond atteinte");
+        // Après la purge, les dernières entrées sont bien présentes.
+        assert!(s.contains(&(MAX_AIR_CONFIRMED as i32 + 499, 0, 0)));
+    }
+
+    #[test]
+    fn nearest_drop_exclut_les_echecs() {
+        let from = [0.0, 0.0, 0.0];
+        let candidates: Vec<(i32, [f64; 3])> = vec![
+            (1, [1.0, 0.0, 0.0]),
+            (2, [5.0, 0.0, 0.0]),
+            (3, [50.0, 0.0, 0.0]), // hors rayon
+        ];
+        let mut excluded = HashSet::new();
+        // Le plus proche (id 1) est disponible.
+        assert_eq!(
+            nearest_drop_from(&candidates, from, 8.0, &excluded),
+            Some((1, [1.0, 0.0, 0.0]))
+        );
+        // id 1 tenté sans succès → on passe au suivant (id 2), pas de re-tentative.
+        excluded.insert(1);
+        assert_eq!(
+            nearest_drop_from(&candidates, from, 8.0, &excluded),
+            Some((2, [5.0, 0.0, 0.0]))
+        );
+        // Tous les drops dans le rayon exclus → None (id 3 est hors rayon).
+        excluded.insert(2);
+        assert_eq!(nearest_drop_from(&candidates, from, 8.0, &excluded), None);
+        // Rayon plus grand : id 3 redevient candidat.
+        assert_eq!(
+            nearest_drop_from(&candidates, from, 60.0, &excluded),
+            Some((3, [50.0, 0.0, 0.0]))
+        );
+    }
+
+    #[test]
+    fn declare_recipes_ne_garde_que_les_decodables() {
+        let mut body = Vec::new();
+        write_varint(3, &mut body); // 3 recettes déclarées
+                                    // Recette 1 : crafting_shaped (type 0) valide, 1x1.
+        write_string("minecraft:test_a", &mut body);
+        write_varint(0, &mut body); // crafting_shaped
+        write_string("", &mut body); // group
+        write_varint(0, &mut body); // category
+        write_varint(1, &mut body); // width
+        write_varint(1, &mut body); // height
+        write_varint(0, &mut body); // 1 ingrédient, liste vide (count 0)
+        write_varint(0, &mut body); // résultat : slot vide
+        body.push(0); // showNotification = false
+                      // Recette 2 : type inconnu (99) → données illisibles → PAS enregistrée.
+        write_string("minecraft:test_b", &mut body);
+        write_varint(99, &mut body);
+        // Recette 3 : jamais atteinte (break après l'échec).
+        write_string("minecraft:test_c", &mut body);
+        write_varint(1, &mut body);
+        let names = parse_declared_recipe_names(&body);
+        assert_eq!(names, vec!["minecraft:test_a".to_string()]);
+        // Paquet vide / count 0 → liste vide.
+        let mut empty = Vec::new();
+        write_varint(0, &mut empty);
+        assert!(parse_declared_recipe_names(&empty).is_empty());
+    }
+
+    #[test]
+    fn tool_class_ok_par_bloc() {
+        // Bois → hache (et "pickaxe" ne doit PAS compter comme "axe").
+        assert!(tool_class_ok("iron_axe", "oak_log"));
+        assert!(tool_class_ok("wooden_axe", "spruce_wood"));
+        assert!(!tool_class_ok("iron_pickaxe", "oak_log"));
+        assert!(!tool_class_ok("hand", "oak_log"));
+        // Terre/sable → pelle.
+        assert!(tool_class_ok("wooden_shovel", "dirt"));
+        assert!(tool_class_ok("iron_shovel", "gravel"));
+        assert!(!tool_class_ok("wooden_shovel", "stone"));
+        // Pierre/minerais → pioche.
+        assert!(tool_class_ok("stone_pickaxe", "iron_ore"));
+        assert!(tool_class_ok("wooden_pickaxe", "cobblestone"));
+        assert!(tool_class_ok("diamond_pickaxe", "deepslate_diamond_ore"));
+        assert!(!tool_class_ok("hand", "stone"));
+        assert!(!tool_class_ok("iron_axe", "obsidian"));
+        // Pas de classe spécifique → tout outil convient.
+        assert!(tool_class_ok("hand", "glass"));
+        assert!(tool_class_ok("stick", "oak_leaves"));
+    }
 }

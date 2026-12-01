@@ -7,6 +7,120 @@ use crate::items_gen::item_name;
 use crate::protocol::{write_position, write_string, write_varint};
 use crate::recipes::{item_id, recipe_for};
 
+/// La distance au carré `d2` est-elle dans le rayon `radius` ?
+/// (le facteur 3x de recherche lointaine est géré par `find_block_any`).
+fn within_radius(d2: i64, radius: i32) -> bool {
+    let r = radius as i64;
+    d2 <= r * r
+}
+
+/// Nombre de ticks d'attente borné après un minage de durée `t` secondes.
+/// `t = INFINITY` (bloc incassable, ex: bedrock, hardness < 0) est borné à 600 s
+/// pour éviter un overflow du `as usize` (+ 40 ticks de marge).
+fn mining_wait_budget(t: f64) -> usize {
+    ((t.min(600.0) * 20.0) as usize).saturating_add(40)
+}
+
+/// Convertit un index interne (fenêtre 0) en index externe de la fenêtre ouverte.
+/// Fenêtre 0 (inventaire 2x2) : aucune conversion. Fenêtre de conteneur :
+/// conversion via `inventory::internal_to_container` (la grille 1..=9 est
+/// identique dans les deux layouts, seuls les slots joueur diffèrent).
+fn external_slot(window_id: u8, window_len: usize, internal: i16) -> i16 {
+    if window_id == 0 {
+        internal
+    } else {
+        crate::inventory::internal_to_container(internal as usize, window_len)
+            .map(|e| e as i16)
+            .unwrap_or(internal)
+    }
+}
+
+/// Un clic de craft simulé : slot EXTERNE de la fenêtre, bouton, mode,
+/// et item curseur à envoyer avec le paquet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CraftClick {
+    slot: i16,
+    button: i8,
+    mode: i32,
+    carried: Option<(i32, i32)>,
+}
+
+/// Séquence de clics pour poser les ingrédients d'un plan dans la grille de craft.
+/// `window_id`/`window_len` : fenêtre ouverte (0 = inventaire, pas de conversion) ;
+/// `src_of(item)` → (slot INTERNE source, count). Les slots joueur sont convertis
+/// en index externes de la fenêtre ; les slots de grille (1..=9) restent tels quels.
+/// Retourne None si un ingrédient n'a pas de source.
+fn craft_click_sequence(
+    window_id: u8,
+    window_len: usize,
+    plan: &[(i32, i16, i32)],
+    src_of: &dyn Fn(i32) -> Option<(usize, i32)>,
+) -> Option<Vec<CraftClick>> {
+    let mut clicks = Vec::new();
+    let mut carried: Option<(i32, i32)> = None;
+    for &(item, gslot, count) in plan {
+        let (src_internal, src_count) = src_of(item)?;
+        let src = external_slot(window_id, window_len, src_internal as i16);
+        // Ramasser le stack source.
+        clicks.push(CraftClick {
+            slot: src,
+            button: 0,
+            mode: 0,
+            carried,
+        });
+        carried = Some((item, src_count));
+        // Poser `count` items un par un dans la cellule de grille.
+        for _ in 0..count {
+            clicks.push(CraftClick {
+                slot: gslot,
+                button: 1,
+                mode: 0,
+                carried,
+            });
+            if let Some((_, c)) = carried.as_mut() {
+                *c -= 1;
+            }
+        }
+        // Remettre le reste sur la source.
+        if carried.map(|(_, c)| c) > Some(0) {
+            clicks.push(CraftClick {
+                slot: src,
+                button: 0,
+                mode: 0,
+                carried,
+            });
+            carried = None;
+        }
+    }
+    Some(clicks)
+}
+
+/// Décision de sélection hotbar (pur, testable) : que faut-il faire pour avoir
+/// `item` en main ? `Select` = déjà en hotbar (aucune fermeture de fenêtre
+/// nécessaire), `Move` = déplacer un slot (l'appelant devra fermer la fenêtre 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HotbarPlan {
+    Select(usize),
+    Move { from: usize, to: usize },
+    NotFound,
+    NoFreeSlot,
+}
+
+fn plan_hotbar_selection(inv: &crate::inventory::Inventory, item: i32) -> HotbarPlan {
+    let Some(slot) = inv.find(item) else {
+        return HotbarPlan::NotFound;
+    };
+    if (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST).contains(&slot) {
+        return HotbarPlan::Select(slot - crate::inventory::HOTBAR_FIRST);
+    }
+    let Some(to) = (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST)
+        .find(|&i| inv.slots.get(i).map(|s| s.is_none()).unwrap_or(false))
+    else {
+        return HotbarPlan::NoFreeSlot;
+    };
+    HotbarPlan::Move { from: slot, to }
+}
+
 impl Bot {
     /// Cherche un bloc par nom, dans un rayon autour du bot.
     /// **Mémoire d'abord** : si une position de ce bloc a déjà été apprise
@@ -26,7 +140,8 @@ impl Bot {
             let dy = (cand.1 - by) as i64;
             let dz = (cand.2 - bz) as i64;
             let d2 = dx * dx + dy * dy + dz * dz;
-            let in_reach = d2 <= (radius as i64 * 3) * (radius as i64 * 3);
+            // Portée = radius (le facteur 3x est déjà géré par find_block_any).
+            let in_reach = within_radius(d2, radius);
             let current = self.world.block_name(cand.0, cand.1, cand.2);
             if in_reach && current == Some(block_name) {
                 return Some(cand);
@@ -71,9 +186,13 @@ impl Bot {
                 .map(|(tool, avg)| (tool.to_string(), avg))
         });
         if let Some((tool, _avg)) = best {
-            let id = item_id(&tool);
-            if self.inventory.find(id).is_some() {
-                self.select_hotbar_by_item(id).await;
+            // Lookup fallible : memory.json peut contenir un outil inconnu
+            // (ancien format, item retiré…) — on l'ignore au lieu de paniquer.
+            if crate::recipes::item_exists(&tool) {
+                let id = item_id(&tool);
+                if self.inventory.find(id).is_some() {
+                    self.select_hotbar_by_item(id).await;
+                }
             }
         }
         // Outil réellement en main + départ du chrono (apprentissage minage).
@@ -126,8 +245,10 @@ impl Bot {
 
         // Miner le bloc (peut prendre du temps)
         if let Some(t) = self.dig(x, y, z).await {
-            // Attendre la fin du minage
-            for _ in 0..(t * 20.0) as usize + 40 {
+            // Attendre la fin du minage (budget borné : t = INFINITY pour un bloc
+            // incassable comme la bedrock ne doit pas faire paniquer le `as usize`).
+            let budget = mining_wait_budget(t);
+            for _ in 0..budget {
                 if self.mining_done() {
                     break;
                 }
@@ -341,6 +462,13 @@ impl Bot {
         } else {
             0 // inventaire (2x2)
         };
+        // Longueur de la fenêtre ouverte : sert à convertir les index internes
+        // (fenêtre 0) en index externes de la fenêtre de conteneur réellement ouverte.
+        let window_len = if window_id == 0 {
+            46
+        } else {
+            self.inventory.container_len(window_id).unwrap_or(46)
+        };
         let grid: &[i16] = if recipe.needs_table {
             &[1, 2, 3, 4, 5, 6, 7, 8, 9]
         } else {
@@ -381,43 +509,31 @@ impl Bot {
             }
         }
 
-        // Vider la grille d'abord (placer le contenu ailleurs) : on suppose la grille vide
-        // (le serveur met a jour via set_slot ; on drain entre chaque clic).
-        let mut carried: Option<(i32, i32)> = None;
-        for (item, gslot, count) in &plan {
-            let Some(src) = self.inventory.find(*item) else {
-                eprintln!("craft: ingrédient {item} introuvable");
-                return false;
-            };
-            let src_count = self
-                .inventory
-                .slots
-                .get(src)
-                .and_then(|s| s.as_ref())
-                .map(|s| s.count)
-                .unwrap_or(0);
-            // ramasser le stack source
-            self.click_window_carried(window_id, src as i16, 0, 0, carried)
+        // Plan de clics : les slots joueur (sources, case vide) sont des index INTERNES
+        // fenêtre 0 ; la fenêtre ouverte (table 46 slots…) a son propre layout, donc on
+        // les convertit en index externes via craft_click_sequence. La grille (1..=9)
+        // a les mêmes index dans les deux layouts.
+        let Some(clicks) = craft_click_sequence(window_id, window_len, &plan, &|item| {
+            self.inventory.find(item).map(|s| {
+                let count = self
+                    .inventory
+                    .slots
+                    .get(s)
+                    .and_then(|x| x.as_ref())
+                    .map(|x| x.count)
+                    .unwrap_or(0);
+                (s, count)
+            })
+        }) else {
+            eprintln!("craft: ingrédient introuvable dans l'inventaire");
+            return false;
+        };
+        for c in &clicks {
+            self.click_window_carried(window_id, c.slot, c.button, c.mode, c.carried)
                 .await
                 .ok();
-            carried = Some((*item, src_count));
-            // poser `count` items un par un dans la cellule de grille
-            for _ in 0..*count {
-                self.click_window_carried(window_id, *gslot, 1, 0, carried)
-                    .await
-                    .ok();
-                if let Some((_, c)) = carried.as_mut() {
-                    *c -= 1;
-                }
-            }
-            // remettre le reste sur la source
-            if carried.map(|(_, c)| c) > Some(0) {
-                self.click_window_carried(window_id, src as i16, 0, 0, carried)
-                    .await
-                    .ok();
-                carried = None;
-            }
-            for _ in 0..5 {
+            // Le serveur valide chaque clic via set_slot : on drain entre chaque clic.
+            for _ in 0..3 {
                 self.drain_packets().await;
             }
         }
@@ -438,7 +554,8 @@ impl Bot {
                 break;
             }
         }
-        // Prendre le curseur dans un slot vide de l'inventaire
+        // Prendre le curseur dans un slot vide de l'inventaire (index interne 9..45,
+        // converti en externe si une fenêtre de conteneur est ouverte).
         if let Some(c) = self.inventory.carried.clone() {
             if c.id == recipe.result {
                 let empty = (9..45i16).find(|&i| {
@@ -448,6 +565,7 @@ impl Bot {
                         .is_none_or(|s| s.is_none())
                 });
                 if let Some(slot) = empty {
+                    let slot = external_slot(window_id, window_len, slot);
                     self.click_window_carried(window_id, slot, 0, 0, Some((c.id, c.count)))
                         .await
                         .ok();
@@ -552,57 +670,50 @@ impl Bot {
 
     /// Sélectionne dans la hotbar le slot contenant l'item donné.
     /// Si l'item est hors hotbar, le déplace par clics vers un slot libre.
+    /// La fenêtre de conteneur ouverte n'est fermée QUE si un déplacement de slot
+    /// est réellement nécessaire (item déjà en hotbar → simple changement de slot).
     pub async fn select_hotbar_by_item(&mut self, item: i32) -> bool {
-        // Fermer toute fenêtre de conteneur ouverte : les clics doivent viser la fenêtre 0.
-        if let Some(wid) = self.open_window_id {
-            self.conn
-                .send(ids::play_s::CONTAINER_CLOSE, &[wid])
-                .await
-                .ok();
-            self.open_window_id = None;
-            for _ in 0..5 {
-                self.drain_packets().await;
+        match plan_hotbar_selection(&self.inventory, item) {
+            HotbarPlan::Select(hotbar_index) => {
+                // Item déjà en hotbar : on ne touche à aucune fenêtre ouverte.
+                self.select_hotbar(hotbar_index).await.ok();
+                true
             }
-        }
-        let Some(slot) = self.inventory.find(item) else {
-            return false;
-        };
-        if (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST).contains(&slot) {
-            self.select_hotbar(slot - crate::inventory::HOTBAR_FIRST)
-                .await
-                .ok();
-            return true;
-        }
-        let Some(target) =
-            (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST).find(|&i| {
+            HotbarPlan::Move { from, to } => {
+                // Déplacement nécessaire : les clics doivent viser la fenêtre 0,
+                // donc fermer toute fenêtre de conteneur ouverte d'abord.
+                if let Some(wid) = self.open_window_id {
+                    self.conn
+                        .send(ids::play_s::CONTAINER_CLOSE, &[wid])
+                        .await
+                        .ok();
+                    self.open_window_id = None;
+                    for _ in 0..5 {
+                        self.drain_packets().await;
+                    }
+                }
+                if self.click_slot(from as i16).await.is_err() {
+                    return false;
+                }
+                for _ in 0..20 {
+                    self.drain_packets().await;
+                }
+                if self.click_slot(to as i16).await.is_err() {
+                    return false;
+                }
+                for _ in 0..20 {
+                    self.drain_packets().await;
+                }
+                self.select_hotbar(to - crate::inventory::HOTBAR_FIRST)
+                    .await
+                    .ok();
                 self.inventory
-                    .slots
-                    .get(i)
-                    .map(|s| s.is_none())
-                    .unwrap_or(false)
-            })
-        else {
-            return false;
-        };
-        if self.click_slot(slot as i16).await.is_err() {
-            return false;
+                    .held(to - crate::inventory::HOTBAR_FIRST)
+                    .map(|s| s.id)
+                    == Some(item)
+            }
+            HotbarPlan::NotFound | HotbarPlan::NoFreeSlot => false,
         }
-        for _ in 0..20 {
-            self.drain_packets().await;
-        }
-        if self.click_slot(target as i16).await.is_err() {
-            return false;
-        }
-        for _ in 0..20 {
-            self.drain_packets().await;
-        }
-        self.select_hotbar(target - crate::inventory::HOTBAR_FIRST)
-            .await
-            .ok();
-        self.inventory
-            .held(target - crate::inventory::HOTBAR_FIRST)
-            .map(|s| s.id)
-            == Some(item)
     }
 
     /// Affiche l'inventaire (debug).
@@ -795,7 +906,8 @@ impl Bot {
             ) {
                 self.goto_and_dig(x, y, z).await;
             } else if let Some((x, y, z)) = self.find_block_any(&["stone", "cobblestone"], 60) {
-                self.goto(x, y - 1, z).await;
+                // Trouvé plus loin : y aller ET miner (un goto seul ne rapporte rien).
+                self.goto_and_dig(x, y, z).await;
             } else {
                 break;
             }
@@ -825,16 +937,12 @@ impl Bot {
                 println!("minerai de fer en ({}, {}, {})", x, y, z);
                 self.goto_and_dig(x, y, z).await;
             } else {
-                // Descendre un peu et chercher
-                if let Some(p) = self.pos {
-                    let y = (p[1] as i32) - 10;
-                    if let Some((x, _, z)) =
-                        self.find_block_any(&["iron_ore", "deepslate_iron_ore"], 40)
-                    {
-                        self.goto(x, y.max(-59), z).await;
-                    } else {
-                        break;
-                    }
+                // Chercher plus loin : y aller ET miner le minerai trouvé
+                // (un goto sans dig ne rapporte rien).
+                if let Some((x, y, z)) =
+                    self.find_block_any(&["iron_ore", "deepslate_iron_ore"], 40)
+                {
+                    self.goto_and_dig(x, y, z).await;
                 } else {
                     break;
                 }
@@ -858,5 +966,161 @@ impl Bot {
         self.craft("iron_axe").await;
         self.dump_inventory();
         self.count_item("iron_pickaxe") > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::{Inventory, ItemStack, HOTBAR_FIRST, HOTBAR_LAST, STORAGE_FIRST};
+
+    #[test]
+    fn within_radius_aligne_sur_radius() {
+        // Le 3x n'est plus appliqué ici (géré par find_block_any).
+        assert!(within_radius(9, 3));
+        assert!(within_radius(0, 0));
+        assert!(!within_radius(10, 3));
+        assert!(
+            !within_radius((3 * 4) * (3 * 4), 3),
+            "12 blocs hors rayon 3"
+        );
+        assert!(within_radius((3 * 4) * (3 * 4), 12));
+    }
+
+    #[test]
+    fn budget_minage_borne_sans_panic() {
+        // Bloc incassable (bedrock, hardness < 0) → t = INFINITY : pas de panic,
+        // budget borné à 600 s * 20 ticks + 40.
+        let bedrock = crate::blocks_gen::block_state_by_name("bedrock").unwrap();
+        let t = crate::blocks_gen::break_time_secs_with(bedrock, false);
+        assert!(t.is_infinite());
+        assert_eq!(mining_wait_budget(t), 600 * 20 + 40);
+        assert_eq!(mining_wait_budget(f64::INFINITY), 600 * 20 + 40);
+        assert_eq!(mining_wait_budget(f64::NAN), 600 * 20 + 40); // min(NaN, 600) = 600
+                                                                 // Durée normale : t * 20 + 40.
+        assert_eq!(mining_wait_budget(1.5), 70);
+        assert_eq!(mining_wait_budget(0.0), 40);
+    }
+
+    #[test]
+    fn plan_clics_craft_table_index_externes() {
+        // Table de craft ouverte (window 1, 46 slots) : les slots joueur internes
+        // doivent être convertis en index externes (hotbar interne 36..=44 → 37..=45).
+        let plan: Vec<(i32, i16, i32)> = vec![(10, 1, 3), (11, 5, 2)];
+        // item 10 en slot interne 20 (stockage, count 5) ; item 11 en slot 40 (hotbar, count 2).
+        let src_of = |item: i32| match item {
+            10 => Some((20usize, 5i32)),
+            11 => Some((40usize, 2i32)),
+            _ => None,
+        };
+        let clicks = craft_click_sequence(1, 46, &plan, &src_of).unwrap();
+        let ext20 = crate::inventory::internal_to_container(20, 46).unwrap() as i16; // 21
+        let ext40 = crate::inventory::internal_to_container(40, 46).unwrap() as i16; // 41
+        assert_eq!(ext20, 21);
+        assert_eq!(ext40, 41);
+        // item 10 : ramasser (externe 21), poser 3x dans la grille (slot 1, inchangé), remettre le reste.
+        assert_eq!(
+            clicks[0],
+            CraftClick {
+                slot: 21,
+                button: 0,
+                mode: 0,
+                carried: None
+            }
+        );
+        assert_eq!(clicks[1].slot, 1);
+        assert_eq!(clicks[2].slot, 1);
+        assert_eq!(clicks[3].slot, 1);
+        assert_eq!(
+            clicks[3].carried,
+            Some((10, 3)),
+            "curseur avant la 3e pose (5-2 posés)"
+        );
+        assert_eq!(
+            clicks[4],
+            CraftClick {
+                slot: 21,
+                button: 0,
+                mode: 0,
+                carried: Some((10, 2))
+            }
+        );
+        // item 11 : count 2, on pose 2 → plus de reste (2-2=0) → pas de clic de remise.
+        assert_eq!(
+            clicks[5],
+            CraftClick {
+                slot: 41,
+                button: 0,
+                mode: 0,
+                carried: None
+            }
+        );
+        assert_eq!(
+            clicks[6],
+            CraftClick {
+                slot: 5,
+                button: 1,
+                mode: 0,
+                carried: Some((11, 2))
+            }
+        );
+        assert_eq!(
+            clicks[7],
+            CraftClick {
+                slot: 5,
+                button: 1,
+                mode: 0,
+                carried: Some((11, 1))
+            }
+        );
+        assert_eq!(clicks.len(), 8);
+        // Fenêtre 0 (inventaire 2x2) : aucune conversion, index internes envoyés tels quels.
+        let clicks0 = craft_click_sequence(0, 46, &plan, &src_of).unwrap();
+        assert_eq!(clicks0[0].slot, 20);
+        assert_eq!(clicks0[5].slot, 40);
+        assert_eq!(clicks0.len(), 8);
+        // Ingrédient sans source → None.
+        assert!(craft_click_sequence(1, 46, &[(999, 1, 1)], &src_of).is_none());
+    }
+
+    #[test]
+    fn external_slot_conversion_fenetres() {
+        // Fenêtre 0 : identité.
+        assert_eq!(external_slot(0, 46, 40), 40);
+        // Table (46 slots) : hotbar interne 36..=44 → externe 37..=45, stockage 9..=35 → 10..=36.
+        assert_eq!(external_slot(1, 46, 44), 45);
+        assert_eq!(external_slot(1, 46, 36), 37);
+        assert_eq!(external_slot(1, 46, 9), 10);
+        assert_eq!(external_slot(1, 46, 35), 36);
+        // Hors section joueur (grille/résultat) : repli sur l'index interne.
+        assert_eq!(external_slot(1, 46, 3), 3);
+    }
+
+    #[test]
+    fn plan_selection_sans_fermeture_si_deja_en_hotbar() {
+        let mut inv = Inventory::new();
+        inv.slots.resize(46, None);
+        inv.slots[40] = Some(ItemStack { id: 42, count: 1 }); // hotbar (index 4)
+        inv.slots[12] = Some(ItemStack { id: 7, count: 1 }); // stockage
+                                                             // Item déjà en hotbar → Select : la fenêtre ouverte (ex: Some(1)) peut rester
+                                                             // ouverte, aucun CONTAINER_CLOSE n'est envoyé par l'appelant.
+        assert_eq!(plan_hotbar_selection(&inv, 42), HotbarPlan::Select(4));
+        // Item en stockage → Move : fermeture de fenêtre nécessaire côté appelant.
+        assert_eq!(
+            plan_hotbar_selection(&inv, 7),
+            HotbarPlan::Move {
+                from: 12,
+                to: HOTBAR_FIRST
+            }
+        );
+        assert_eq!(plan_hotbar_selection(&inv, 999), HotbarPlan::NotFound);
+        // Hotbar pleine, item en stockage → NoFreeSlot.
+        let mut inv2 = Inventory::new();
+        inv2.slots.resize(46, None);
+        for i in HOTBAR_FIRST..=HOTBAR_LAST {
+            inv2.slots[i] = Some(ItemStack { id: 1, count: 1 });
+        }
+        inv2.slots[STORAGE_FIRST] = Some(ItemStack { id: 9, count: 1 });
+        assert_eq!(plan_hotbar_selection(&inv2, 9), HotbarPlan::NoFreeSlot);
     }
 }

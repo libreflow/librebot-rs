@@ -9,8 +9,10 @@ pub const HOTBAR_FIRST: usize = 36;
 pub const HOTBAR_LAST: usize = 44;
 pub const OFFHAND: usize = 45;
 pub const STORAGE_FIRST: usize = 9;
-/// Nombre de slots joueur dans une fenêtre de conteneur (27 stockage + 9 hotbar + 1 offhand).
-const PLAYER_SECTION: usize = 37;
+/// Nombre de slots joueur dans une fenêtre de conteneur (27 stockage + 9 hotbar).
+/// En 1.21.1, l'offhand n'existe que dans la fenêtre 0 : les fenêtres de conteneur
+/// (table de craft = 46 slots, coffre = 63, fourneau = 39…) n'ont que 36 slots joueur.
+const PLAYER_SECTION: usize = 36;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemStack {
@@ -78,11 +80,13 @@ impl Inventory {
         let internal = if window_id == 0 {
             Some(slot as usize)
         } else if window_id == 0xff {
-            // window -1 : indexation "inventaire brut" (0-8 hotbar, 9-35 stockage, 36-39 armure, 40 offhand)
+            // window -1 : indexation "inventaire brut" vanilla (0-8 hotbar, 9-35 stockage,
+            // 36-39 armure avec 36=bottes … 39=casque, 40 offhand) → interne fenêtre 0
+            // (hotbar 36-44, stockage 9-35, armure 5=casque … 8=bottes, 45 offhand).
             match slot {
                 0..=8 => Some(HOTBAR_FIRST + slot as usize),
                 9..=35 => Some(slot as usize),
-                36..=39 => Some(5 + (slot as usize - 36)),
+                36..=39 => Some(8 - (slot as usize - 36)),
                 40 => Some(OFFHAND),
                 _ => None,
             }
@@ -143,22 +147,46 @@ impl Inventory {
             .map(|s| s.count)
             .sum()
     }
+
+    /// Nombre de slots de la dernière fenêtre de conteneur connue pour `window_id`
+    /// (sert à convertir les index internes fenêtre 0 en index externes).
+    pub(crate) fn container_len(&self, window_id: u8) -> Option<usize> {
+        match self.last_container {
+            Some((w, n)) if w == window_id => Some(n),
+            _ => None,
+        }
+    }
 }
 
 /// Mappe un slot de fenêtre conteneur (fenêtre != 0) vers l'index interne joueur.
-/// La section joueur est en fin de fenêtre : stockage, hotbar, offhand.
-/// Retourne None pour les slots appartenant au conteneur lui-même.
+/// La section joueur est en fin de fenêtre, sur 36 slots SANS offhand :
+/// les 9 derniers slots = hotbar (dernier slot de la fenêtre = HOTBAR_LAST),
+/// les 27 précédents = stockage. Retourne None pour les slots du conteneur lui-même.
 fn container_to_internal(external: usize, window_len: usize) -> Option<usize> {
     if window_len < PLAYER_SECTION {
         return None;
     }
     let from_end = window_len - 1 - external;
     match from_end {
-        0 => Some(OFFHAND),
-        1..=9 => Some(HOTBAR_FIRST + (9 - from_end)),
-        10..=36 => Some(STORAGE_FIRST + (36 - from_end)),
+        0..=8 => Some(HOTBAR_LAST - from_end),
+        9..=35 => Some(STORAGE_FIRST + (35 - from_end)),
         _ => None,
     }
+}
+
+/// Inverse de `container_to_internal` : index interne joueur (fenêtre 0) → slot
+/// externe d'une fenêtre de conteneur de `window_len` slots. Retourne None hors
+/// section joueur (grille de craft, résultat, armure, offhand…).
+pub fn internal_to_container(internal: usize, window_len: usize) -> Option<usize> {
+    if window_len < PLAYER_SECTION {
+        return None;
+    }
+    let from_end = match internal {
+        HOTBAR_FIRST..=HOTBAR_LAST => HOTBAR_LAST - internal,
+        STORAGE_FIRST..HOTBAR_FIRST => 35 - (internal - STORAGE_FIRST),
+        _ => return None,
+    };
+    Some(window_len - 1 - from_end)
 }
 
 /// Décode un slot (protocole 767 / 1.21.1) :
@@ -318,18 +346,91 @@ mod tests {
 
     #[test]
     fn mapping_fenetre_conteneur() {
-        // Table 3x3 : 10 slots conteneur + 37 joueur
-        for e in 10..=46 {
-            let internal = container_to_internal(e, 47).unwrap();
+        // Table de craft 1.21.1 : 46 slots = 10 conteneur (0 résultat + grille 1-9)
+        // + 36 joueur, SANS offhand (l'offhand n'existe que dans la fenêtre 0).
+        for e in 10..=45 {
+            let internal = container_to_internal(e, 46).unwrap();
             assert!(
-                internal == OFFHAND || (STORAGE_FIRST..=HOTBAR_LAST).contains(&internal),
+                (STORAGE_FIRST..=HOTBAR_LAST).contains(&internal),
                 "e={} -> {:?}",
                 e,
                 internal
             );
         }
-        assert_eq!(container_to_internal(10, 47), Some(9)); // 1er slot joueur = début stockage
-        assert_eq!(container_to_internal(46, 47), Some(45)); // dernier = offhand
-        assert_eq!(container_to_internal(9, 47), None); // slot du conteneur
+        assert_eq!(container_to_internal(45, 46), Some(HOTBAR_LAST)); // dernier slot = fin hotbar
+        assert_eq!(container_to_internal(37, 46), Some(HOTBAR_FIRST)); // début hotbar
+        assert_eq!(container_to_internal(10, 46), Some(STORAGE_FIRST)); // 1er slot joueur = début stockage
+        assert_eq!(container_to_internal(36, 46), Some(STORAGE_FIRST + 26)); // fin stockage
+        assert_eq!(container_to_internal(9, 46), None); // slot de la grille de craft
+        assert_eq!(container_to_internal(0, 46), None); // slot résultat
+                                                        // Coffre 63 slots : 27 conteneur + 36 joueur (même section joueur en fin).
+        assert_eq!(container_to_internal(62, 63), Some(HOTBAR_LAST));
+        assert_eq!(container_to_internal(54, 63), Some(HOTBAR_FIRST));
+        assert_eq!(container_to_internal(27, 63), Some(STORAGE_FIRST));
+        assert_eq!(container_to_internal(26, 63), None);
+    }
+
+    #[test]
+    fn mapping_interne_vers_conteneur_inverse() {
+        // internal_to_container est l'inverse exact de container_to_internal (fenêtre 46).
+        for e in 10..=45 {
+            let internal = container_to_internal(e, 46).unwrap();
+            assert_eq!(internal_to_container(internal, 46), Some(e));
+        }
+        assert_eq!(internal_to_container(HOTBAR_LAST, 46), Some(45));
+        assert_eq!(internal_to_container(HOTBAR_FIRST, 46), Some(37));
+        assert_eq!(internal_to_container(STORAGE_FIRST, 46), Some(10));
+        // Hors section joueur : pas de conversion (grille, résultat, armure, offhand).
+        assert_eq!(internal_to_container(OFFHAND, 46), None);
+        assert_eq!(internal_to_container(0, 46), None);
+        assert_eq!(internal_to_container(5, 46), None);
+    }
+
+    #[test]
+    fn set_slot_0xff_armure_non_inversee() {
+        // window -1 (0xff) : indexation brute vanilla 36=bottes … 39=casque, 40=offhand.
+        // En interne fenêtre 0 : 5=casque … 8=bottes (l'armure est "tête d'abord").
+        let mut inv = Inventory::new();
+        inv.slots.resize(46, None);
+        for (slot, id) in [
+            (36i16, 100),
+            (37, 101),
+            (38, 102),
+            (39, 103),
+            (40, 104),
+            (0, 105),
+            (9, 106),
+        ] {
+            let mut body = Vec::new();
+            body.push(0xff);
+            write_varint(0, &mut body); // state id
+            body.extend_from_slice(&slot.to_be_bytes());
+            body.extend_from_slice(&slot_bytes(Some((id, 1))));
+            inv.apply_set_slot(&body).unwrap();
+        }
+        assert_eq!(inv.slots[8].as_ref().map(|s| s.id), Some(100)); // 36 = bottes → interne 8
+        assert_eq!(inv.slots[7].as_ref().map(|s| s.id), Some(101)); // 37 = jambières → 7
+        assert_eq!(inv.slots[6].as_ref().map(|s| s.id), Some(102)); // 38 = plastron → 6
+        assert_eq!(inv.slots[5].as_ref().map(|s| s.id), Some(103)); // 39 = casque → 5
+        assert_eq!(inv.slots[OFFHAND].as_ref().map(|s| s.id), Some(104)); // 40 = offhand
+        assert_eq!(inv.slots[HOTBAR_FIRST].as_ref().map(|s| s.id), Some(105)); // 0 = hotbar 0
+        assert_eq!(inv.slots[9].as_ref().map(|s| s.id), Some(106)); // 9 = stockage, identique
+    }
+
+    #[test]
+    fn container_len_apres_window_items() {
+        // window_items sur une fenêtre 1 de 46 slots (table de craft) : mémorise (1, 46).
+        let mut body = Vec::new();
+        body.push(1); // window id
+        write_varint(0, &mut body); // state id
+        write_varint(46, &mut body); // 46 slots
+        for _ in 0..46 {
+            body.extend_from_slice(&slot_bytes(None));
+        }
+        body.extend_from_slice(&slot_bytes(None)); // carried
+        let mut inv = Inventory::new();
+        inv.apply_window_items(&body).unwrap();
+        assert_eq!(inv.container_len(1), Some(46));
+        assert_eq!(inv.container_len(2), None);
     }
 }

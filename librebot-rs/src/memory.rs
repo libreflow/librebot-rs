@@ -11,6 +11,10 @@
 //!
 //! Tout est borné en taille (plafonds) pour éviter une croissance infinie du
 //! fichier, et sérialisé via le mini-JSON maison (`crate::json`, zéro dep).
+//!
+//! Le fichier `memory.json` est lu/écrit **à côté de l'exécutable**
+//! (`std::env::current_exe`), et non relatif au répertoire courant (CWD) :
+//! le bot retrouve ainsi sa mémoire quel que soit d'où il est lancé.
 
 use crate::json::Json;
 use std::collections::HashMap;
@@ -190,7 +194,11 @@ impl Memory {
     // ---- Chemins appris ----
 
     /// Enregistre un trajet réussi (appelé quand le bot atteint son objectif).
+    /// Un trajet de longueur 0 (start == goal, chemin vide) n'apprend rien.
     pub fn record_path(&mut self, start: Pos, goal: Pos, waypoints: &[Pos]) {
+        if start == goal {
+            return;
+        }
         let key = path_key(start, goal);
         let new = !self.paths.contains_key(&key);
         let e = self.paths.entry(key).or_default();
@@ -448,19 +456,35 @@ impl Memory {
     }
 
     pub fn save_to_file(&self) {
-        if let Err(e) = self.save_to(Path::new(MEMORY_FILE)) {
+        if let Err(e) = self.save_to(&default_memory_path()) {
             eprintln!("[memory] sauvegarde impossible : {e}");
         }
     }
 
     pub fn load_from_file() -> Memory {
-        Memory::load_from(Path::new(MEMORY_FILE))
+        Memory::load_from(&default_memory_path())
     }
+}
+
+/// Chemin effectif de `memory.json` : à côté de l'exécutable quand on peut le
+/// déterminer (`std::env::current_exe`), sinon relatif au CWD (fallback).
+/// Ainsi le bot retrouve sa mémoire quel que soit le répertoire de lancement.
+fn default_memory_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .map(|dir| dir.join(MEMORY_FILE))
+        .unwrap_or_else(|| std::path::PathBuf::from(MEMORY_FILE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    /// Compteur pour des répertoires temporaires uniques (l'horloge Windows a
+    /// une résolution d'environ 15 ms : pid + timestamp seul serait flaky).
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn remember_nearest_forget() {
@@ -574,7 +598,11 @@ mod tests {
 
     #[test]
     fn load_from_fichier_absent_ou_casse() {
-        let dir = std::env::temp_dir().join(format!("librebot-mem-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "librebot-mem-test-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("absent.json");
         assert_eq!(Memory::load_from(&missing).blocks.len(), 0);
@@ -594,8 +622,40 @@ mod tests {
     }
 
     #[test]
+    fn path_zero_length_ignore() {
+        // Un trajet start == goal (chemin vide) ne doit rien apprendre.
+        let mut m = Memory::new();
+        m.record_path((5, 64, 5), (5, 64, 5), &[]);
+        m.record_path((5, 64, 5), (5, 64, 5), &[(5, 64, 5)]);
+        assert!(m.paths.is_empty());
+        assert_eq!(m.paths_learned, 0);
+        // Un vrai trajet est bien enregistré.
+        m.record_path((5, 64, 5), (8, 64, 5), &[(6, 64, 5)]);
+        assert_eq!(m.paths.len(), 1);
+    }
+
+    #[test]
+    fn memory_file_path_relatif_a_l_executable() {
+        let p = default_memory_path();
+        assert!(
+            p.ends_with(MEMORY_FILE),
+            "le fichier s'appelle {MEMORY_FILE}"
+        );
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            p.parent(),
+            exe.parent(),
+            "memory.json est à côté de l'exécutable, pas relatif au CWD"
+        );
+    }
+
+    #[test]
     fn save_load_file_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("librebot-mem-io-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "librebot-mem-io-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("memory.json");
         let mut m = Memory::new();
