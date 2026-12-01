@@ -58,7 +58,9 @@ async fn respawn_automatique_apres_mort() {
 
         // 3) le serveur renvoie le joueur : respawn (0x47) puis position (0x40)
         conn.send(0x47, &[]).await.unwrap();
-        conn.send(0x40, &position_body(0.5, 65.0, 0.5, 55)).await.unwrap();
+        conn.send(0x40, &position_body(0.5, 65.0, 0.5, 55))
+            .await
+            .unwrap();
         let body = expect(&mut conn, 0x00).await;
         assert_eq!(Body(&body).varint(), 55, "teleport_confirm attendu");
     });

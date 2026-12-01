@@ -18,7 +18,9 @@ async fn marche_saut_et_arrivee() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, Some(5))).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, Some(5)))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(0.5, -50.0, 0.5, 100))
             .await
             .unwrap();
@@ -95,7 +97,11 @@ async fn marche_saut_et_arrivee() {
     assert_eq!(bot.path_len(), 0, "chemin non terminé");
     let p = bot.pos.unwrap();
     assert!((p[0] - 7.5).abs() < 0.3, "x final = {}", p[0]);
-    assert!((p[1] - (MIN_Y + 1) as f64).abs() < 0.05, "y final = {}", p[1]);
+    assert!(
+        (p[1] - (MIN_Y + 1) as f64).abs() < 0.05,
+        "y final = {}",
+        p[1]
+    );
 
     server.await.unwrap();
 }

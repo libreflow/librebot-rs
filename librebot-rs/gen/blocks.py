@@ -30,7 +30,7 @@ rows.sort()
 TEMPLATE = '''//! Généré depuis minecraft-data (blocks.json 1.21.1 + blockCollisionShapes.json 1.21.3).
 //! Ne pas éditer à la main : relancer gen/blocks.py.
 
-pub const MC_BLOCKS: [(u32, &str, bool, f32); {n}] = [
+pub static MC_BLOCKS: [(u32, &str, bool, f32); {n}] = [
 {entries}
 ];
 

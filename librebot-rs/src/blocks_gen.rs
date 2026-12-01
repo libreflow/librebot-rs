@@ -1,7 +1,7 @@
 //! Généré depuis minecraft-data (blocks.json 1.21.1 + blockCollisionShapes.json 1.21.3).
 //! Ne pas éditer à la main : relancer gen/blocks.py.
 
-pub const MC_BLOCKS: [(u32, &str, bool, f32); 1060] = [
+pub static MC_BLOCKS: [(u32, &str, bool, f32); 1060] = [
     (1, "air", false, 0.0_f32),
     (2, "stone", true, 1.5_f32),
     (3, "granite", true, 1.5_f32),
@@ -1062,7 +1062,6 @@ pub const MC_BLOCKS: [(u32, &str, bool, f32); 1060] = [
     (26650, "trial_spawner", true, 50.0_f32),
     (26682, "vault", true, 50.0_f32),
     (26684, "heavy_core", true, 10.0_f32),
-
 ];
 
 /// Plages triées par état max exclusif ; la ligne i couvre les états < MC_BLOCKS[i].0.

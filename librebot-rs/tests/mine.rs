@@ -18,7 +18,9 @@ async fn mine_et_pose() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(2.5, -50.0, 0.5, 100))
             .await
             .unwrap();
@@ -49,7 +51,9 @@ async fn mine_et_pose() {
         let _ = dig;
 
         // Le serveur casse le bloc.
-        conn.send(0x09, &block_change_body(2, MIN_Y, 0, 0)).await.unwrap();
+        conn.send(0x09, &block_change_body(2, MIN_Y, 0, 0))
+            .await
+            .unwrap();
 
         // Puis le bot doit envoyer le finish (avec la même séquence) ;
         // entre-temps il tombe dans le trou qu'il vient de creuser : ignorer les 0x1b.
@@ -131,7 +135,11 @@ async fn mine_et_pose() {
         }
     }
     assert!(bot.mining_done(), "minage jamais terminé");
-    assert_eq!(bot.world.block_name(2, MIN_Y, 0), Some("air"), "le monde n'est pas à jour");
+    assert_eq!(
+        bot.world.block_name(2, MIN_Y, 0),
+        Some("air"),
+        "le monde n'est pas à jour"
+    );
 
     bot.place(2, MIN_Y, 1, 3).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;

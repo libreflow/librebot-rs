@@ -18,7 +18,9 @@ async fn chute_et_aterrissage() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(0.5, -50.0, 0.5, 100))
             .await
             .unwrap();
@@ -78,7 +80,11 @@ async fn chute_et_aterrissage() {
     }
     assert!(bot.on_ground, "jamais on_ground côté bot");
     let p = bot.pos.unwrap();
-    assert!((p[1] - (MIN_Y + 1) as f64).abs() < 0.05, "y final = {}", p[1]);
+    assert!(
+        (p[1] - (MIN_Y + 1) as f64).abs() < 0.05,
+        "y final = {}",
+        p[1]
+    );
     assert_eq!(bot.world.block_name(0, MIN_Y, 0), Some("stone"));
     assert!(bot.world.is_solid(0, MIN_Y, 0));
 

@@ -114,7 +114,11 @@ async fn craft_place_les_ingredients_dans_la_grille() {
         // 2) clic droit sur la cellule de grille 1 : poser 1 log
         let b = expect(&mut conn, 0x0e).await;
         let (slot, button, _) = parse_click(&b);
-        assert_eq!((slot, button), (1, 1), "place-1 attendu sur la grille (slot 1, bouton droit)");
+        assert_eq!(
+            (slot, button),
+            (1, 1),
+            "place-1 attendu sur la grille (slot 1, bouton droit)"
+        );
         // 3) place_recipe avec la bonne recette
         let b = expect(&mut conn, 0x22).await;
         let mut bb = Body(&b);
@@ -127,13 +131,18 @@ async fn craft_place_les_ingredients_dans_la_grille() {
         // 4) le bot prend le curseur dans un slot vide
         let b = expect(&mut conn, 0x0e).await;
         let (slot, button, _) = parse_click(&b);
-        assert!(slot >= 9, "le curseur doit etre pose dans le stockage, slot={slot}");
+        assert!(
+            slot >= 9,
+            "le curseur doit etre pose dans le stockage, slot={slot}"
+        );
         assert_eq!(button, 0);
         let placed = slot;
         conn.send(0x15, &set_slot_body(0, 3, placed, planks, 4))
             .await
             .unwrap();
-        conn.send(0x15, &set_slot_body(0, 3, -1, 0, 0)).await.unwrap();
+        conn.send(0x15, &set_slot_body(0, 3, -1, 0, 0))
+            .await
+            .unwrap();
     });
 
     let mut bot = Bot::connect(&addr.ip().to_string(), addr.port(), "LibreBot")
@@ -155,7 +164,9 @@ async fn chute_de_haut_ne_traverse_pas_le_sol() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
         // Chute de 164 blocs : à vitesse terminale le bot parcourt ~3,9 blocs/tick.
         conn.send(0x40, &position_body(0.5, 100.0, 0.5, 42))
             .await
@@ -214,7 +225,9 @@ async fn minage_renvoie_finish_jusqua_confirmation() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(0.5, (MIN_Y + 2) as f64, 0.5, 9))
             .await
             .unwrap();
@@ -238,7 +251,8 @@ async fn minage_renvoie_finish_jusqua_confirmation() {
                             // garder la socket ouverte pendant que le bot traite la confirmation
                             while let Ok(Ok(ReadOutcome::Packet(..))) =
                                 timeout(Duration::from_secs(2), conn.read_packet()).await
-                            {}
+                            {
+                            }
                         }
                     }
                 }
@@ -246,7 +260,10 @@ async fn minage_renvoie_finish_jusqua_confirmation() {
                 _ => break,
             }
         }
-        assert!(finishes >= 2, "le bot doit renvoyer FINISH (reçu {finishes})");
+        assert!(
+            finishes >= 2,
+            "le bot doit renvoyer FINISH (reçu {finishes})"
+        );
     });
 
     let mut bot = Bot::connect(&addr.ip().to_string(), addr.port(), "LibreBot")
@@ -257,13 +274,16 @@ async fn minage_renvoie_finish_jusqua_confirmation() {
     bot.drain_packets().await;
     let t = bot.dig(0, MIN_Y, 0).await.expect("dig stone");
     // à mains nues sur la stone (outil requis) : h*5 = 7.5 s, pas h*1.5 = 2.25 s
-    assert!(t > 5.0, "temps de minage mains nues attendu ~7.5s, obtenu {t}");
+    assert!(
+        t > 5.0,
+        "temps de minage mains nues attendu ~7.5s, obtenu {t}"
+    );
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut n = 0u32;
     while !bot.mining_done() && Instant::now() < deadline {
         // drain_packets bloque 50 ms quand rien n'est en attente : ne l'appeler
         // qu'à intervalles réguliers pour garder une cadence de ticks rapide
-        if n % 10 == 0 {
+        if n.is_multiple_of(10) {
             bot.drain_packets().await;
         }
         bot.tick(0.05).await.unwrap();
@@ -271,7 +291,10 @@ async fn minage_renvoie_finish_jusqua_confirmation() {
     }
     bot.drain_packets().await;
     assert!(bot.mining_done(), "minage jamais terminé");
-    assert!(bot.air_confirmed.contains(&(0, MIN_Y, 0)), "casse non confirmée par le serveur");
+    assert!(
+        bot.air_confirmed.contains(&(0, MIN_Y, 0)),
+        "casse non confirmée par le serveur"
+    );
     server.await.unwrap();
 }
 
@@ -281,7 +304,10 @@ fn break_time_selon_outil() {
     let stone = librebot_rs::blocks_gen::block_state_by_name("stone").unwrap();
     let with_pickaxe = break_time_secs_with(stone, true);
     let bare_hands = break_time_secs_with(stone, false);
-    assert!((with_pickaxe - 2.25).abs() < 0.01, "avec pioche: {with_pickaxe}");
+    assert!(
+        (with_pickaxe - 2.25).abs() < 0.01,
+        "avec pioche: {with_pickaxe}"
+    );
     assert!((bare_hands - 7.5).abs() < 0.01, "mains nues: {bare_hands}");
 }
 
@@ -303,11 +329,18 @@ fn slot_avec_composants_usuels_se_lit() {
     write_varint(0, &mut b); // removed
     let mut bb = Body(&b);
     let slot = librebot_rs::inventory::read_slot(&mut bb);
-    assert!(slot.is_some(), "le slot avec composants usuels doit se lire");
+    assert!(
+        slot.is_some(),
+        "le slot avec composants usuels doit se lire"
+    );
     let s = slot.unwrap().unwrap();
     assert_eq!(s.id, item_id("sponge"));
     assert_eq!(s.count, 1);
-    assert!(bb.rest().is_empty(), "tout le slot doit etre consommé, reste {:?}", bb.rest());
+    assert!(
+        bb.rest().is_empty(),
+        "tout le slot doit etre consommé, reste {:?}",
+        bb.rest()
+    );
 
     // fenêtre complète avec ce slot : aucun abort
     let mut w = Vec::new();
@@ -323,6 +356,7 @@ fn slot_avec_composants_usuels_se_lit() {
     }
     write_varint(0, &mut w); // carried
     let mut inv = Inventory::new();
-    inv.apply_window_items(&w).expect("window_items doit passer malgré les composants");
+    inv.apply_window_items(&w)
+        .expect("window_items doit passer malgré les composants");
     assert_eq!(inv.count(item_id("sponge")), 1);
 }

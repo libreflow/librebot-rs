@@ -1,7 +1,7 @@
 //! Généré depuis minecraft-data (items.json 1.21.1).
 //! Ne pas éditer à la main : relancer gen/items.py.
 
-pub const MC_ITEMS: [(i32, &str); 1333] = [
+pub static MC_ITEMS: [(i32, &str); 1333] = [
     (0, "air"),
     (1, "stone"),
     (2, "granite"),
@@ -1335,7 +1335,6 @@ pub const MC_ITEMS: [(i32, &str); 1333] = [
     (1330, "vault"),
     (1331, "ominous_bottle"),
     (1332, "breeze_rod"),
-
 ];
 
 pub fn item_name(id: i32) -> &'static str {

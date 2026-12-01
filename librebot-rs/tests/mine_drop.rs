@@ -26,6 +26,7 @@ fn set_slot_player_body(item: i32, count: i32) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[allow(unused_assignments)] // `picked` sert de garde anti-doublon dans la boucle
 async fn minage_confirmed_puis_ramassage_drop() {
     let (listener, addr) = free_listener().await;
     let drop_id = 9001;
@@ -34,7 +35,9 @@ async fn minage_confirmed_puis_ramassage_drop() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, Some(5))).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, Some(5)))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(2.5, -50.0, 0.5, 100))
             .await
             .unwrap();
@@ -42,9 +45,12 @@ async fn minage_confirmed_puis_ramassage_drop() {
         assert_eq!(Body(&confirm).varint(), 100);
 
         // Drop d'item posé à 3 blocs du spawn du bot
-        conn.send(0x01, &spawn_entity_body(drop_id, ITEM_ENTITY_TYPE, 5.5, -63.0, 0.5))
-            .await
-            .unwrap();
+        conn.send(
+            0x01,
+            &spawn_entity_body(drop_id, ITEM_ENTITY_TYPE, 5.5, -63.0, 0.5),
+        )
+        .await
+        .unwrap();
 
         // Boucle : attendre le finish du minage -> casser le bloc côté serveur ;
         // puis attendre que le bot soit proche du drop -> confirmer le ramassage.
@@ -74,8 +80,12 @@ async fn minage_confirmed_puis_ramassage_drop() {
                     let _y = b.f64();
                     let z = b.f64();
                     if (x - 5.5).powi(2) + (z - 0.5).powi(2) < 2.25 {
-                        conn.send(0x42, &remove_entities_body(&[drop_id])).await.unwrap();
-                        conn.send(0x15, &set_slot_player_body(log_item, 1)).await.unwrap();
+                        conn.send(0x42, &remove_entities_body(&[drop_id]))
+                            .await
+                            .unwrap();
+                        conn.send(0x15, &set_slot_player_body(log_item, 1))
+                            .await
+                            .unwrap();
                         picked = true;
                         break;
                     }

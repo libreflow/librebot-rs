@@ -1,0 +1,37 @@
+name: fuzz (nightly)
+
+on:
+  schedule:
+    - cron: "0 3 * * *" # tous les jours à 03:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-fuzz:
+    name: cargo-fuzz (60 s par cible)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: installe cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: fuzz_parse_frame
+        working-directory: librebot-rs/fuzz
+        run: cargo +nightly fuzz run fuzz_parse_frame -- -max_total_time=60 -artifact_prefix=artifacts/
+      - name: fuzz_nbt
+        working-directory: librebot-rs/fuzz
+        run: cargo +nightly fuzz run fuzz_nbt -- -max_total_time=60 -artifact_prefix=artifacts/
+      - name: fuzz_body
+        working-directory: librebot-rs/fuzz
+        run: cargo +nightly fuzz run fuzz_body -- -max_total_time=60 -artifact_prefix=artifacts/
+      - name: upload artifacts (crash reproductibles)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: librebot-rs/fuzz/artifacts/

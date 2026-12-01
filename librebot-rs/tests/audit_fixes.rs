@@ -72,7 +72,7 @@ fn multi_block_change_body(records: &[(i32, i32, i32, i32)]) -> Vec<u8> {
     // (x, z, y, state) -> record ; chunkCoordinates = x<<42 | z<<20 | y(section)
     let mut b = Vec::new();
     // chunk (0,0), section y = MIN_Y/16 = -4 (codé sur 20 bits signés)
-    let v: i64 = (0i64 << 42) | (0i64 << 20) | ((-4i64) & 0xF_FFFF);
+    let v: i64 = (-4i64) & 0xF_FFFF; // x<<42 | z<<20 | section(-4, 20 bits signés) — x=z=0
     b.extend_from_slice(&v.to_be_bytes());
     write_varint(records.len() as i32, &mut b);
     for (x, z, y, state) in records {
@@ -89,12 +89,19 @@ async fn multi_block_change_met_a_jour_le_monde() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
-        // section (0,0) : (3,5,y=0) -> air (0), (2,7,y=0) -> stone (1)
-        conn.send(0x49, &multi_block_change_body(&[(3, 5, 0, 0), (2, 7, 0, 1)]))
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
             .await
             .unwrap();
-        conn.send(0x40, &position_body(0.5, -50.0, 0.5, 100)).await.unwrap();
+        // section (0,0) : (3,5,y=0) -> air (0), (2,7,y=0) -> stone (1)
+        conn.send(
+            0x49,
+            &multi_block_change_body(&[(3, 5, 0, 0), (2, 7, 0, 1)]),
+        )
+        .await
+        .unwrap();
+        conn.send(0x40, &position_body(0.5, -50.0, 0.5, 100))
+            .await
+            .unwrap();
         let _ = expect(&mut conn, 0x00).await; // teleport_confirm
     });
 
@@ -124,8 +131,12 @@ async fn goto_sans_chemin_ne_garde_pas_un_chemin_perime() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
-        conn.send(0x40, &position_body(0.5, -63.0, 0.5, 100)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
+        conn.send(0x40, &position_body(0.5, -63.0, 0.5, 100))
+            .await
+            .unwrap();
         let _ = expect(&mut conn, 0x00).await;
     });
 
@@ -140,7 +151,11 @@ async fn goto_sans_chemin_ne_garde_pas_un_chemin_perime() {
     assert!(bot.path_len() > 0);
     // Cible hors des chunks chargés : aucun chemin -> l'ancien chemin doit être vidé
     assert!(bot.goto(10_000, 64, 10_000).await.is_none());
-    assert_eq!(bot.path_len(), 0, "un goto sans chemin doit vider le chemin");
+    assert_eq!(
+        bot.path_len(),
+        0,
+        "un goto sans chemin doit vider le chemin"
+    );
     server.await.unwrap();
 }
 
@@ -151,8 +166,12 @@ async fn declare_recipes_shaped_avec_show_notification() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x77, &declare_recipes_mixed_body()).await.unwrap();
-        conn.send(0x40, &position_body(0.5, -63.0, 0.5, 100)).await.unwrap();
+        conn.send(0x77, &declare_recipes_mixed_body())
+            .await
+            .unwrap();
+        conn.send(0x40, &position_body(0.5, -63.0, 0.5, 100))
+            .await
+            .unwrap();
         let _ = expect(&mut conn, 0x00).await;
     });
 
@@ -163,7 +182,10 @@ async fn declare_recipes_shaped_avec_show_notification() {
     bot.drain_packets().await; // traite le declare_recipes
     assert_eq!(
         bot.recipes,
-        vec!["minecraft:stick".to_string(), "minecraft:oak_planks".to_string()],
+        vec![
+            "minecraft:stick".to_string(),
+            "minecraft:oak_planks".to_string()
+        ],
         "les 2 recettes doivent être lues (showNotification consommé après le shaped)"
     );
     server.await.unwrap();

@@ -1,23 +1,166 @@
 //! Mission survie : le bot joue en autonomie (bois → pierre → fer → diamant → Nether → End → dragon).
 //! Implémenté comme des méthodes sur `Bot` via ce module.
 
-use crate::bot::Bot;
 use crate::bot::ids;
-use crate::protocol::{write_position, write_varint, write_string};
-use crate::recipes::{item_id, recipe_for};
+use crate::bot::Bot;
 use crate::items_gen::item_name;
+use crate::protocol::{write_position, write_string, write_varint};
+use crate::recipes::{item_id, recipe_for};
+
+/// La distance au carré `d2` est-elle dans le rayon `radius` ?
+/// (le facteur 3x de recherche lointaine est géré par `find_block_any`).
+fn within_radius(d2: i64, radius: i32) -> bool {
+    let r = radius as i64;
+    d2 <= r * r
+}
+
+/// Nombre de ticks d'attente borné après un minage de durée `t` secondes.
+/// `t = INFINITY` (bloc incassable, ex: bedrock, hardness < 0) est borné à 600 s
+/// pour éviter un overflow du `as usize` (+ 40 ticks de marge).
+fn mining_wait_budget(t: f64) -> usize {
+    ((t.min(600.0) * 20.0) as usize).saturating_add(40)
+}
+
+/// Convertit un index interne (fenêtre 0) en index externe de la fenêtre ouverte.
+/// Fenêtre 0 (inventaire 2x2) : aucune conversion. Fenêtre de conteneur :
+/// conversion via `inventory::internal_to_container` (la grille 1..=9 est
+/// identique dans les deux layouts, seuls les slots joueur diffèrent).
+fn external_slot(window_id: u8, window_len: usize, internal: i16) -> i16 {
+    if window_id == 0 {
+        internal
+    } else {
+        crate::inventory::internal_to_container(internal as usize, window_len)
+            .map(|e| e as i16)
+            .unwrap_or(internal)
+    }
+}
+
+/// Un clic de craft simulé : slot EXTERNE de la fenêtre, bouton, mode,
+/// et item curseur à envoyer avec le paquet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CraftClick {
+    slot: i16,
+    button: i8,
+    mode: i32,
+    carried: Option<(i32, i32)>,
+}
+
+/// Séquence de clics pour poser les ingrédients d'un plan dans la grille de craft.
+/// `window_id`/`window_len` : fenêtre ouverte (0 = inventaire, pas de conversion) ;
+/// `src_of(item)` → (slot INTERNE source, count). Les slots joueur sont convertis
+/// en index externes de la fenêtre ; les slots de grille (1..=9) restent tels quels.
+/// Retourne None si un ingrédient n'a pas de source.
+fn craft_click_sequence(
+    window_id: u8,
+    window_len: usize,
+    plan: &[(i32, i16, i32)],
+    src_of: &dyn Fn(i32) -> Option<(usize, i32)>,
+) -> Option<Vec<CraftClick>> {
+    let mut clicks = Vec::new();
+    let mut carried: Option<(i32, i32)> = None;
+    for &(item, gslot, count) in plan {
+        let (src_internal, src_count) = src_of(item)?;
+        let src = external_slot(window_id, window_len, src_internal as i16);
+        // Ramasser le stack source.
+        clicks.push(CraftClick {
+            slot: src,
+            button: 0,
+            mode: 0,
+            carried,
+        });
+        carried = Some((item, src_count));
+        // Poser `count` items un par un dans la cellule de grille.
+        for _ in 0..count {
+            clicks.push(CraftClick {
+                slot: gslot,
+                button: 1,
+                mode: 0,
+                carried,
+            });
+            if let Some((_, c)) = carried.as_mut() {
+                *c -= 1;
+            }
+        }
+        // Remettre le reste sur la source.
+        if carried.map(|(_, c)| c) > Some(0) {
+            clicks.push(CraftClick {
+                slot: src,
+                button: 0,
+                mode: 0,
+                carried,
+            });
+            carried = None;
+        }
+    }
+    Some(clicks)
+}
+
+/// Décision de sélection hotbar (pur, testable) : que faut-il faire pour avoir
+/// `item` en main ? `Select` = déjà en hotbar (aucune fermeture de fenêtre
+/// nécessaire), `Move` = déplacer un slot (l'appelant devra fermer la fenêtre 0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HotbarPlan {
+    Select(usize),
+    Move { from: usize, to: usize },
+    NotFound,
+    NoFreeSlot,
+}
+
+fn plan_hotbar_selection(inv: &crate::inventory::Inventory, item: i32) -> HotbarPlan {
+    let Some(slot) = inv.find(item) else {
+        return HotbarPlan::NotFound;
+    };
+    if (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST).contains(&slot) {
+        return HotbarPlan::Select(slot - crate::inventory::HOTBAR_FIRST);
+    }
+    let Some(to) = (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST)
+        .find(|&i| inv.slots.get(i).map(|s| s.is_none()).unwrap_or(false))
+    else {
+        return HotbarPlan::NoFreeSlot;
+    };
+    HotbarPlan::Move { from: slot, to }
+}
 
 impl Bot {
-    /// Cherche un bloc par nom dans les chunks chargés, dans un rayon autour du bot.
+    /// Cherche un bloc par nom, dans un rayon autour du bot.
+    /// **Mémoire d'abord** : si une position de ce bloc a déjà été apprise
+    /// (et est toujours valide dans le monde chargé), on la renvoie sans
+    /// balayer les chunks ; sinon on balaie et on mémorise le résultat.
     /// Retourne (x, y, z) du bloc le plus proche.
-    pub fn find_block(&self, block_name: &str, radius: i32) -> Option<(i32, i32, i32)> {
+    pub fn find_block(&mut self, block_name: &str, radius: i32) -> Option<(i32, i32, i32)> {
         let p = self.pos?;
-        let (bx, by, bz) = (p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
-        self.world.find_block_named(bx, by, bz, radius, block_name)
+        let (bx, by, bz) = (
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        );
+        // 1) Mémoire : position connue la plus proche, si toujours valide.
+        if let Some(cand) = self.memory.nearest_known_block(block_name, (bx, by, bz)) {
+            let dx = (cand.0 - bx) as i64;
+            let dy = (cand.1 - by) as i64;
+            let dz = (cand.2 - bz) as i64;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            // Portée = radius (le facteur 3x est déjà géré par find_block_any).
+            let in_reach = within_radius(d2, radius);
+            let current = self.world.block_name(cand.0, cand.1, cand.2);
+            if in_reach && current == Some(block_name) {
+                return Some(cand);
+            }
+            if current != Some(block_name) {
+                // Le bloc n'est plus là (cassé, chunk rechargé…) : on l'oublie.
+                self.memory.forget_block(block_name, cand);
+            }
+        }
+        // 2) Balayage des chunks chargés + mémorisation du résultat.
+        let found = self.world.find_block_named(bx, by, bz, radius, block_name);
+        if let Some(pos) = found {
+            self.memory.remember_block(block_name, pos);
+        }
+        found
     }
 
     /// Cherche plusieurs noms de blocs (ex: tous les types de troncs).
-    pub fn find_block_any(&self, names: &[&str], radius: i32) -> Option<(i32, i32, i32)> {
+    pub fn find_block_any(&mut self, names: &[&str], radius: i32) -> Option<(i32, i32, i32)> {
         for name in names {
             if let Some(pos) = self.find_block(name, radius) {
                 return Some(pos);
@@ -34,12 +177,40 @@ impl Bot {
 
     /// Va vers un bloc et le mine. Retourne true si miné.
     pub async fn goto_and_dig(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let block_name = self.world.block_name(x, y, z);
+        // Apprentissage : si la mémoire connaît le meilleur outil pour ce bloc
+        // et qu'on l'a en inventaire, on le sélectionne avant de miner.
+        let best = block_name.and_then(|bn| {
+            self.memory
+                .best_tool(bn)
+                .map(|(tool, avg)| (tool.to_string(), avg))
+        });
+        if let Some((tool, _avg)) = best {
+            // Lookup fallible : memory.json peut contenir un outil inconnu
+            // (ancien format, item retiré…) — on l'ignore au lieu de paniquer.
+            if crate::recipes::item_exists(&tool) {
+                let id = item_id(&tool);
+                if self.inventory.find(id).is_some() {
+                    self.select_hotbar_by_item(id).await;
+                }
+            }
+        }
+        // Outil réellement en main + départ du chrono (apprentissage minage).
+        let tool = self
+            .inventory
+            .held(self.selected_hotbar)
+            .map(|s| item_name(s.id))
+            .unwrap_or("hand");
+        let t0 = self.tick_count;
         // Se rapprocher si le bloc est loin
-        let dist = self.pos.map(|p| {
-            let dx = p[0] - (x as f64 + 0.5);
-            let dz = p[2] - (z as f64 + 0.5);
-            (dx * dx + dz * dz).sqrt()
-        }).unwrap_or(0.0);
+        let dist = self
+            .pos
+            .map(|p| {
+                let dx = p[0] - (x as f64 + 0.5);
+                let dz = p[2] - (z as f64 + 0.5);
+                (dx * dx + dz * dz).sqrt()
+            })
+            .unwrap_or(0.0);
 
         let dist_to = |p: [f64; 3]| {
             // Portée vanilla : distance 3D entre l'œil (pieds + 1.62) et le centre du bloc (max 4.5).
@@ -56,8 +227,11 @@ impl Bot {
                 self.goto(sx, sy, sz).await;
                 // Attendre d'arriver (simplifié : attendre que le path soit vide)
                 for _ in 0..200 {
-                    if self.path_len() == 0 { break; }
-                    self.drain_packets().await; self.tick(0.05).await.ok();
+                    if self.path_len() == 0 {
+                        break;
+                    }
+                    self.drain_packets().await;
+                    self.tick(0.05).await.ok();
                 }
             }
         }
@@ -71,21 +245,38 @@ impl Bot {
 
         // Miner le bloc (peut prendre du temps)
         if let Some(t) = self.dig(x, y, z).await {
-            // Attendre la fin du minage
-            for _ in 0..(t * 20.0) as usize + 40 {
-                if self.mining_done() { break; }
-                self.drain_packets().await; self.tick(0.05).await.ok();
+            // Attendre la fin du minage (budget borné : t = INFINITY pour un bloc
+            // incassable comme la bedrock ne doit pas faire paniquer le `as usize`).
+            let budget = mining_wait_budget(t);
+            for _ in 0..budget {
+                if self.mining_done() {
+                    break;
+                }
+                self.drain_packets().await;
+                self.tick(0.05).await.ok();
             }
             // Attendre la confirmation serveur : block_change reçu avec état air
             for _ in 0..40 {
                 self.drain_packets().await;
-                if self.air_confirmed.contains(&(x, y, z)) { break; }
+                if self.air_confirmed.contains(&(x, y, z)) {
+                    break;
+                }
                 self.tick(0.05).await.ok();
             }
             let broke = self.air_confirmed.contains(&(x, y, z));
             if !broke {
                 println!("bloc non cassé côté serveur en ({x}, {y}, {z})");
+                if let Some(bn) = block_name {
+                    self.memory.record_mining_failure(bn, tool);
+                }
                 return false;
+            }
+            // Apprentissage : durée réelle observée pour (bloc, outil) + le
+            // bloc n'existe plus, on l'oublie de la mémoire des positions.
+            if let Some(bn) = block_name {
+                let ticks = self.tick_count.saturating_sub(t0);
+                self.memory.record_mining(bn, tool, ticks);
+                self.memory.forget_block(bn, (x, y, z));
             }
             // Ramasser les drops (entités item) autour du bloc miné
             let n = self.collect_drops(8.0).await;
@@ -96,7 +287,9 @@ impl Bot {
                 self.goto(x, y, z).await;
                 for _ in 0..60 {
                     self.drain_packets().await;
-                    if self.path_len() == 0 { break; }
+                    if self.path_len() == 0 {
+                        break;
+                    }
                     self.tick(0.05).await.ok();
                 }
                 for _ in 0..20 {
@@ -116,7 +309,17 @@ impl Bot {
         let y_top = (y_hint + 24).min(crate::world::MIN_Y + crate::world::WORLD_HEIGHT - 2);
         let y_bot = (y_hint - 48).max(crate::world::MIN_Y + 1);
         let mut best: Option<(i32, i32, i32, i32)> = None;
-        for (dx, dz) in [(0, 0), (4, 0), (-4, 0), (0, 4), (0, -4), (8, 0), (-8, 0), (0, 8), (0, -8)] {
+        for (dx, dz) in [
+            (0, 0),
+            (4, 0),
+            (-4, 0),
+            (0, 4),
+            (0, -4),
+            (8, 0),
+            (-8, 0),
+            (0, 8),
+            (0, -8),
+        ] {
             let (cx, cz) = (x + dx, z + dz);
             for y in (y_bot..=y_top).rev() {
                 if crate::path::walkable(&self.world, cx, y, cz) {
@@ -133,7 +336,16 @@ impl Bot {
 
     /// Trouve une position libre (solide en dessous, air au niveau pieds et tête) à côté d'un bloc.
     fn find_adjacent_free(&self, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
-        for (dx, dz) in [(1,0),(-1,0),(0,1),(0,-1),(1,1),(-1,-1),(1,-1),(-1,1)] {
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+        ] {
             let (nx, nz) = (x + dx, z + dz);
             // Chercher le sol : partir de y+2 vers le bas
             for ny in (y - 5..=y + 3).rev() {
@@ -185,7 +397,13 @@ impl Bot {
                 Some(id) => resolved.push((id, count)),
                 None => {
                     let have = self.inventory.count(ing_id);
-                    eprintln!("craft {}: il manque {} x{} (have {})", result_name, count - have, item_name(ing_id), have);
+                    eprintln!(
+                        "craft {}: il manque {} x{} (have {})",
+                        result_name,
+                        count - have,
+                        item_name(ing_id),
+                        have
+                    );
                     return false;
                 }
             }
@@ -196,10 +414,18 @@ impl Bot {
         let Some(name) = self
             .recipes
             .iter()
-            .find(|r| r.as_str() == full_name || r.as_str() == result_name || r.ends_with(&format!(":{}", result_name)))
+            .find(|r| {
+                r.as_str() == full_name
+                    || r.as_str() == result_name
+                    || r.ends_with(&format!(":{}", result_name))
+            })
             .cloned()
         else {
-            eprintln!("recette {} non déclarée par le serveur ({} recettes)", result_name, self.recipes.len());
+            eprintln!(
+                "recette {} non déclarée par le serveur ({} recettes)",
+                result_name,
+                self.recipes.len()
+            );
             return false;
         };
 
@@ -217,7 +443,12 @@ impl Bot {
 
     /// Place les ingrédients dans la grille de craft par clics, envoie place_recipe,
     /// récupère le résultat sur le curseur dans un slot vide, puis vérifie.
-    async fn send_craft(&mut self, recipe_name: &str, recipe: &crate::recipes::Recipe, resolved: &[(i32, i32)]) -> bool {
+    async fn send_craft(
+        &mut self,
+        recipe_name: &str,
+        recipe: &crate::recipes::Recipe,
+        resolved: &[(i32, i32)],
+    ) -> bool {
         // Si la recette nécessite une table et qu'aucune fenêtre n'est ouverte,
         // on ne peut pas crafter (il faut poser une table d'abord — géré par la mission)
         let window_id = if recipe.needs_table {
@@ -230,6 +461,13 @@ impl Bot {
             }
         } else {
             0 // inventaire (2x2)
+        };
+        // Longueur de la fenêtre ouverte : sert à convertir les index internes
+        // (fenêtre 0) en index externes de la fenêtre de conteneur réellement ouverte.
+        let window_len = if window_id == 0 {
+            46
+        } else {
+            self.inventory.container_len(window_id).unwrap_or(46)
         };
         let grid: &[i16] = if recipe.needs_table {
             &[1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -261,7 +499,9 @@ impl Bot {
                 let mut gi = 0;
                 for (item, count) in resolved.iter() {
                     for _ in 0..*count {
-                        if gi >= grid.len() { break; }
+                        if gi >= grid.len() {
+                            break;
+                        }
                         plan.push((*item, grid[gi], 1));
                         gi += 1;
                     }
@@ -269,31 +509,31 @@ impl Bot {
             }
         }
 
-        // Vider la grille d'abord (placer le contenu ailleurs) : on suppose la grille vide
-        // (le serveur met a jour via set_slot ; on drain entre chaque clic).
-        let mut carried: Option<(i32, i32)> = None;
-        for (item, gslot, count) in &plan {
-            let Some(src) = self.inventory.find(*item) else {
-                eprintln!("craft: ingrédient {item} introuvable");
-                return false;
-            };
-            let src_count = self.inventory.slots.get(src).and_then(|s| s.as_ref()).map(|s| s.count).unwrap_or(0);
-            // ramasser le stack source
-            self.click_window_carried(window_id, src as i16, 0, 0, carried).await.ok();
-            carried = Some((*item, src_count));
-            // poser `count` items un par un dans la cellule de grille
-            for _ in 0..*count {
-                self.click_window_carried(window_id, *gslot, 1, 0, carried).await.ok();
-                if let Some((_, c)) = carried.as_mut() {
-                    *c -= 1;
-                }
-            }
-            // remettre le reste sur la source
-            if carried.map(|(_, c)| c) > Some(0) {
-                self.click_window_carried(window_id, src as i16, 0, 0, carried).await.ok();
-                carried = None;
-            }
-            for _ in 0..5 {
+        // Plan de clics : les slots joueur (sources, case vide) sont des index INTERNES
+        // fenêtre 0 ; la fenêtre ouverte (table 46 slots…) a son propre layout, donc on
+        // les convertit en index externes via craft_click_sequence. La grille (1..=9)
+        // a les mêmes index dans les deux layouts.
+        let Some(clicks) = craft_click_sequence(window_id, window_len, &plan, &|item| {
+            self.inventory.find(item).map(|s| {
+                let count = self
+                    .inventory
+                    .slots
+                    .get(s)
+                    .and_then(|x| x.as_ref())
+                    .map(|x| x.count)
+                    .unwrap_or(0);
+                (s, count)
+            })
+        }) else {
+            eprintln!("craft: ingrédient introuvable dans l'inventaire");
+            return false;
+        };
+        for c in &clicks {
+            self.click_window_carried(window_id, c.slot, c.button, c.mode, c.carried)
+                .await
+                .ok();
+            // Le serveur valide chaque clic via set_slot : on drain entre chaque clic.
+            for _ in 0..3 {
                 self.drain_packets().await;
             }
         }
@@ -314,13 +554,18 @@ impl Bot {
                 break;
             }
         }
-        // Prendre le curseur dans un slot vide de l'inventaire
+        // Prendre le curseur dans un slot vide de l'inventaire (index interne 9..45,
+        // converti en externe si une fenêtre de conteneur est ouverte).
         if let Some(c) = self.inventory.carried.clone() {
             if c.id == recipe.result {
                 let empty = (9..45i16).find(|&i| {
-                    self.inventory.slots.get(i as usize).map_or(true, |s| s.is_none())
+                    self.inventory
+                        .slots
+                        .get(i as usize)
+                        .is_none_or(|s| s.is_none())
                 });
                 if let Some(slot) = empty {
+                    let slot = external_slot(window_id, window_len, slot);
                     self.click_window_carried(window_id, slot, 0, 0, Some((c.id, c.count)))
                         .await
                         .ok();
@@ -336,7 +581,16 @@ impl Bot {
     /// Cherche une cellule libre (solide dessous, air dessus) à proximité.
     fn find_free_cell_near(&self, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
         for dist in 1..=3 {
-            for (dx, dz) in [(dist, 0), (-dist, 0), (0, dist), (0, -dist), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+            for (dx, dz) in [
+                (dist, 0),
+                (-dist, 0),
+                (0, dist),
+                (0, -dist),
+                (1, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+            ] {
                 let (cx, cz) = (x + dx, z + dz);
                 for cy in [y, y + 1] {
                     if self.world.is_solid(cx, cy - 1, cz)
@@ -363,8 +617,15 @@ impl Bot {
             return false;
         }
 
-        let p = match self.pos { Some(p) => p, None => return false };
-        let (fx, fy, fz) = (p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
+        let p = match self.pos {
+            Some(p) => p,
+            None => return false,
+        };
+        let (fx, fy, fz) = (
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        );
         let Some((cx, cy, cz)) = self.find_free_cell_near(fx, fy, fz) else {
             eprintln!("aucune cellule libre autour pour poser la table");
             return false;
@@ -378,7 +639,8 @@ impl Bot {
         if let Some(state) = crate::blocks_gen::block_state_by_name("crafting_table") {
             self.world.set_block_state(cx, cy, cz, state);
         }
-        self.drain_packets().await; self.tick(0.3).await.ok();
+        self.drain_packets().await;
+        self.tick(0.3).await.ok();
 
         // Ouvrir la table : use_item_on (block_place) sur la table, face haut (767)
         let seq = self.sequence + 1;
@@ -397,39 +659,61 @@ impl Bot {
         }
         // Attendre l'open_window
         for _ in 0..40 {
-            if self.open_window_id.is_some() { return true; }
-            self.drain_packets().await; self.tick(0.05).await.ok();
+            if self.open_window_id.is_some() {
+                return true;
+            }
+            self.drain_packets().await;
+            self.tick(0.05).await.ok();
         }
         self.open_window_id.is_some()
     }
 
     /// Sélectionne dans la hotbar le slot contenant l'item donné.
     /// Si l'item est hors hotbar, le déplace par clics vers un slot libre.
+    /// La fenêtre de conteneur ouverte n'est fermée QUE si un déplacement de slot
+    /// est réellement nécessaire (item déjà en hotbar → simple changement de slot).
     pub async fn select_hotbar_by_item(&mut self, item: i32) -> bool {
-        // Fermer toute fenêtre de conteneur ouverte : les clics doivent viser la fenêtre 0.
-        if let Some(wid) = self.open_window_id {
-            self.conn.send(ids::play_s::CONTAINER_CLOSE, &[wid]).await.ok();
-            self.open_window_id = None;
-            for _ in 0..5 { self.drain_packets().await; }
+        match plan_hotbar_selection(&self.inventory, item) {
+            HotbarPlan::Select(hotbar_index) => {
+                // Item déjà en hotbar : on ne touche à aucune fenêtre ouverte.
+                self.select_hotbar(hotbar_index).await.ok();
+                true
+            }
+            HotbarPlan::Move { from, to } => {
+                // Déplacement nécessaire : les clics doivent viser la fenêtre 0,
+                // donc fermer toute fenêtre de conteneur ouverte d'abord.
+                if let Some(wid) = self.open_window_id {
+                    self.conn
+                        .send(ids::play_s::CONTAINER_CLOSE, &[wid])
+                        .await
+                        .ok();
+                    self.open_window_id = None;
+                    for _ in 0..5 {
+                        self.drain_packets().await;
+                    }
+                }
+                if self.click_slot(from as i16).await.is_err() {
+                    return false;
+                }
+                for _ in 0..20 {
+                    self.drain_packets().await;
+                }
+                if self.click_slot(to as i16).await.is_err() {
+                    return false;
+                }
+                for _ in 0..20 {
+                    self.drain_packets().await;
+                }
+                self.select_hotbar(to - crate::inventory::HOTBAR_FIRST)
+                    .await
+                    .ok();
+                self.inventory
+                    .held(to - crate::inventory::HOTBAR_FIRST)
+                    .map(|s| s.id)
+                    == Some(item)
+            }
+            HotbarPlan::NotFound | HotbarPlan::NoFreeSlot => false,
         }
-        let Some(slot) = self.inventory.find(item) else { return false; };
-        if (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST).contains(&slot) {
-            self.select_hotbar(slot - crate::inventory::HOTBAR_FIRST).await.ok();
-            return true;
-        }
-        let Some(target) = (crate::inventory::HOTBAR_FIRST..=crate::inventory::HOTBAR_LAST)
-            .find(|&i| self.inventory.slots.get(i).map(|s| s.is_none()).unwrap_or(false))
-        else { return false; };
-        if self.click_slot(slot as i16).await.is_err() {
-            return false;
-        }
-        for _ in 0..20 { self.drain_packets().await; }
-        if self.click_slot(target as i16).await.is_err() {
-            return false;
-        }
-        for _ in 0..20 { self.drain_packets().await; }
-        self.select_hotbar(target - crate::inventory::HOTBAR_FIRST).await.ok();
-        self.inventory.held(target - crate::inventory::HOTBAR_FIRST).map(|s| s.id) == Some(item)
     }
 
     /// Affiche l'inventaire (debug).
@@ -437,7 +721,13 @@ impl Bot {
         println!("=== Inventaire ===");
         for (i, slot) in self.inventory.slots.iter().enumerate() {
             if let Some(s) = slot {
-                println!("  slot {:2}: {} x{} (id {})", i, item_name(s.id), s.count, s.id);
+                println!(
+                    "  slot {:2}: {} x{} (id {})",
+                    i,
+                    item_name(s.id),
+                    s.count,
+                    s.id
+                );
             }
         }
     }
@@ -451,19 +741,35 @@ impl Bot {
 
     /// Phase 1 : récolter du bois et crafter une table + outils en bois.
     pub async fn phase_wood(&mut self) -> bool {
-        println!("=== Phase 1 : Bois === ({} chunks chargés)", self.world.chunk_count());
-        let logs = ["oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log", "mangrove_log", "cherry_log"];
+        println!(
+            "=== Phase 1 : Bois === ({} chunks chargés)",
+            self.world.chunk_count()
+        );
+        let logs = [
+            "oak_log",
+            "spruce_log",
+            "birch_log",
+            "jungle_log",
+            "acacia_log",
+            "dark_oak_log",
+            "mangrove_log",
+            "cherry_log",
+        ];
 
         // Attendre que les chunks autour du spawn soient chargés (min 25 chunks, max 15s)
         for _ in 0..150 {
             self.drain_packets().await;
-            if self.world.chunk_count() >= 25 { break; }
+            if self.world.chunk_count() >= 25 {
+                break;
+            }
         }
         println!("chunks chargés: {}", self.world.chunk_count());
 
         // Attendre d'avoir atterri (sinon les déplacements partent d'une position aérienne)
         for _ in 0..200 {
-            if self.on_ground { break; }
+            if self.on_ground {
+                break;
+            }
             self.drain_packets().await;
             self.tick(0.05).await.ok();
         }
@@ -476,19 +782,31 @@ impl Bot {
             // Chercher de plus en plus loin
             let radius = 20 + tries * 10;
             if let Some((x, y, z)) = self.find_block_any(&logs, radius.min(80)) {
-                println!("tronc trouvé en ({}, {}, {}) dist~{}, minage...", x, y, z, radius);
+                println!(
+                    "tronc trouvé en ({}, {}, {}) dist~{}, minage...",
+                    x, y, z, radius
+                );
                 self.goto_and_dig(x, y, z).await;
                 // Miner aussi les blocs au-dessus (tronc vertical)
                 for dy in 1..4 {
                     if self.world.block_state(x, y + dy, z).is_some() {
-                        let name = crate::blocks_gen::block_name(self.world.block_state(x, y + dy, z).unwrap());
+                        let name = crate::blocks_gen::block_name(
+                            self.world.block_state(x, y + dy, z).unwrap(),
+                        );
                         if name.ends_with("_log") {
                             self.goto_and_dig(x, y + dy, z).await;
-                        } else { break; }
-                    } else { break; }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
             } else {
-                println!("pas de tronc trouvé (rayon {}), on avance au hasard...", radius);
+                println!(
+                    "pas de tronc trouvé (rayon {}), on avance au hasard...",
+                    radius
+                );
                 // Avancer dans une direction aléatoire pour découvrir de nouveaux chunks
                 if let Some(p) = self.pos {
                     let angle = (tries as f64) * 2.4;
@@ -498,8 +816,11 @@ impl Bot {
                     if let Some((gx, gy, gz)) = self.find_walkable_near(tx, tz, p[1] as i32) {
                         self.goto(gx, gy, gz).await;
                         for _ in 0..100 {
-                            if self.path_len() == 0 { break; }
-                            self.drain_packets().await; self.tick(0.05).await.ok();
+                            if self.path_len() == 0 {
+                                break;
+                            }
+                            self.drain_packets().await;
+                            self.tick(0.05).await.ok();
                         }
                     }
                 }
@@ -508,18 +829,26 @@ impl Bot {
             println!("bûches: {}", got);
         }
         println!("Bûches récoltées: {}", got);
-        if got < 3 { return false; }
+        if got < 3 {
+            return false;
+        }
 
         // Crafter des planches du type de bûche réellement ramassé
-        let planks = self.count_item("oak_planks") + self.count_item("spruce_planks") + self.count_item("birch_planks");
+        let planks = self.count_item("oak_planks")
+            + self.count_item("spruce_planks")
+            + self.count_item("birch_planks");
         if planks < 8 {
             let log = crate::items_gen::MC_ITEMS
                 .iter()
                 .find(|(id, n)| n.ends_with("_log") && self.inventory.count(*id) > 0)
                 .map(|(_, n)| *n);
             match log.and_then(crate::recipes::planks_of_log) {
-                Some(plank) => { self.craft(plank).await; }
-                None => { self.craft("oak_planks").await; }
+                Some(plank) => {
+                    self.craft(plank).await;
+                }
+                None => {
+                    self.craft("oak_planks").await;
+                }
             }
         }
 
@@ -563,16 +892,30 @@ impl Bot {
         let mut tries = 0;
         while self.count_item("cobblestone") < 16 && tries < 30 {
             tries += 1;
-            if let Some((x, y, z)) = self.find_block_any(&["cobblestone", "stone", "deepslate", "tuff", "andesite", "diorite", "granite"], 20) {
+            if let Some((x, y, z)) = self.find_block_any(
+                &[
+                    "cobblestone",
+                    "stone",
+                    "deepslate",
+                    "tuff",
+                    "andesite",
+                    "diorite",
+                    "granite",
+                ],
+                20,
+            ) {
                 self.goto_and_dig(x, y, z).await;
             } else if let Some((x, y, z)) = self.find_block_any(&["stone", "cobblestone"], 60) {
-                self.goto(x, y - 1, z).await;
+                // Trouvé plus loin : y aller ET miner (un goto seul ne rapporte rien).
+                self.goto_and_dig(x, y, z).await;
             } else {
                 break;
             }
         }
         println!("Cobblestone: {}", self.count_item("cobblestone"));
-        if self.count_item("cobblestone") < 12 { return false; }
+        if self.count_item("cobblestone") < 12 {
+            return false;
+        }
 
         self.craft("stone_pickaxe").await;
         self.craft("stone_axe").await;
@@ -594,19 +937,21 @@ impl Bot {
                 println!("minerai de fer en ({}, {}, {})", x, y, z);
                 self.goto_and_dig(x, y, z).await;
             } else {
-                // Descendre un peu et chercher
-                if let Some(p) = self.pos {
-                    let y = (p[1] as i32) - 10;
-                    if let Some((x, _, z)) = self.find_block_any(&["iron_ore", "deepslate_iron_ore"], 40) {
-                        self.goto(x, y.max(-59), z).await;
-                    } else {
-                        break;
-                    }
-                } else { break; }
+                // Chercher plus loin : y aller ET miner le minerai trouvé
+                // (un goto sans dig ne rapporte rien).
+                if let Some((x, y, z)) =
+                    self.find_block_any(&["iron_ore", "deepslate_iron_ore"], 40)
+                {
+                    self.goto_and_dig(x, y, z).await;
+                } else {
+                    break;
+                }
             }
         }
         println!("Raw iron: {}", self.count_item("raw_iron"));
-        if self.count_item("raw_iron") < 5 { return false; }
+        if self.count_item("raw_iron") < 5 {
+            return false;
+        }
 
         // Fondre le fer dans le fourneau (simplifié : on suppose qu'on a un fourneau posé)
         // TODO: ouvrir le fourneau et fondre
@@ -621,5 +966,161 @@ impl Bot {
         self.craft("iron_axe").await;
         self.dump_inventory();
         self.count_item("iron_pickaxe") > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::{Inventory, ItemStack, HOTBAR_FIRST, HOTBAR_LAST, STORAGE_FIRST};
+
+    #[test]
+    fn within_radius_aligne_sur_radius() {
+        // Le 3x n'est plus appliqué ici (géré par find_block_any).
+        assert!(within_radius(9, 3));
+        assert!(within_radius(0, 0));
+        assert!(!within_radius(10, 3));
+        assert!(
+            !within_radius((3 * 4) * (3 * 4), 3),
+            "12 blocs hors rayon 3"
+        );
+        assert!(within_radius((3 * 4) * (3 * 4), 12));
+    }
+
+    #[test]
+    fn budget_minage_borne_sans_panic() {
+        // Bloc incassable (bedrock, hardness < 0) → t = INFINITY : pas de panic,
+        // budget borné à 600 s * 20 ticks + 40.
+        let bedrock = crate::blocks_gen::block_state_by_name("bedrock").unwrap();
+        let t = crate::blocks_gen::break_time_secs_with(bedrock, false);
+        assert!(t.is_infinite());
+        assert_eq!(mining_wait_budget(t), 600 * 20 + 40);
+        assert_eq!(mining_wait_budget(f64::INFINITY), 600 * 20 + 40);
+        assert_eq!(mining_wait_budget(f64::NAN), 600 * 20 + 40); // min(NaN, 600) = 600
+                                                                 // Durée normale : t * 20 + 40.
+        assert_eq!(mining_wait_budget(1.5), 70);
+        assert_eq!(mining_wait_budget(0.0), 40);
+    }
+
+    #[test]
+    fn plan_clics_craft_table_index_externes() {
+        // Table de craft ouverte (window 1, 46 slots) : les slots joueur internes
+        // doivent être convertis en index externes (hotbar interne 36..=44 → 37..=45).
+        let plan: Vec<(i32, i16, i32)> = vec![(10, 1, 3), (11, 5, 2)];
+        // item 10 en slot interne 20 (stockage, count 5) ; item 11 en slot 40 (hotbar, count 2).
+        let src_of = |item: i32| match item {
+            10 => Some((20usize, 5i32)),
+            11 => Some((40usize, 2i32)),
+            _ => None,
+        };
+        let clicks = craft_click_sequence(1, 46, &plan, &src_of).unwrap();
+        let ext20 = crate::inventory::internal_to_container(20, 46).unwrap() as i16; // 21
+        let ext40 = crate::inventory::internal_to_container(40, 46).unwrap() as i16; // 41
+        assert_eq!(ext20, 21);
+        assert_eq!(ext40, 41);
+        // item 10 : ramasser (externe 21), poser 3x dans la grille (slot 1, inchangé), remettre le reste.
+        assert_eq!(
+            clicks[0],
+            CraftClick {
+                slot: 21,
+                button: 0,
+                mode: 0,
+                carried: None
+            }
+        );
+        assert_eq!(clicks[1].slot, 1);
+        assert_eq!(clicks[2].slot, 1);
+        assert_eq!(clicks[3].slot, 1);
+        assert_eq!(
+            clicks[3].carried,
+            Some((10, 3)),
+            "curseur avant la 3e pose (5-2 posés)"
+        );
+        assert_eq!(
+            clicks[4],
+            CraftClick {
+                slot: 21,
+                button: 0,
+                mode: 0,
+                carried: Some((10, 2))
+            }
+        );
+        // item 11 : count 2, on pose 2 → plus de reste (2-2=0) → pas de clic de remise.
+        assert_eq!(
+            clicks[5],
+            CraftClick {
+                slot: 41,
+                button: 0,
+                mode: 0,
+                carried: None
+            }
+        );
+        assert_eq!(
+            clicks[6],
+            CraftClick {
+                slot: 5,
+                button: 1,
+                mode: 0,
+                carried: Some((11, 2))
+            }
+        );
+        assert_eq!(
+            clicks[7],
+            CraftClick {
+                slot: 5,
+                button: 1,
+                mode: 0,
+                carried: Some((11, 1))
+            }
+        );
+        assert_eq!(clicks.len(), 8);
+        // Fenêtre 0 (inventaire 2x2) : aucune conversion, index internes envoyés tels quels.
+        let clicks0 = craft_click_sequence(0, 46, &plan, &src_of).unwrap();
+        assert_eq!(clicks0[0].slot, 20);
+        assert_eq!(clicks0[5].slot, 40);
+        assert_eq!(clicks0.len(), 8);
+        // Ingrédient sans source → None.
+        assert!(craft_click_sequence(1, 46, &[(999, 1, 1)], &src_of).is_none());
+    }
+
+    #[test]
+    fn external_slot_conversion_fenetres() {
+        // Fenêtre 0 : identité.
+        assert_eq!(external_slot(0, 46, 40), 40);
+        // Table (46 slots) : hotbar interne 36..=44 → externe 37..=45, stockage 9..=35 → 10..=36.
+        assert_eq!(external_slot(1, 46, 44), 45);
+        assert_eq!(external_slot(1, 46, 36), 37);
+        assert_eq!(external_slot(1, 46, 9), 10);
+        assert_eq!(external_slot(1, 46, 35), 36);
+        // Hors section joueur (grille/résultat) : repli sur l'index interne.
+        assert_eq!(external_slot(1, 46, 3), 3);
+    }
+
+    #[test]
+    fn plan_selection_sans_fermeture_si_deja_en_hotbar() {
+        let mut inv = Inventory::new();
+        inv.slots.resize(46, None);
+        inv.slots[40] = Some(ItemStack { id: 42, count: 1 }); // hotbar (index 4)
+        inv.slots[12] = Some(ItemStack { id: 7, count: 1 }); // stockage
+                                                             // Item déjà en hotbar → Select : la fenêtre ouverte (ex: Some(1)) peut rester
+                                                             // ouverte, aucun CONTAINER_CLOSE n'est envoyé par l'appelant.
+        assert_eq!(plan_hotbar_selection(&inv, 42), HotbarPlan::Select(4));
+        // Item en stockage → Move : fermeture de fenêtre nécessaire côté appelant.
+        assert_eq!(
+            plan_hotbar_selection(&inv, 7),
+            HotbarPlan::Move {
+                from: 12,
+                to: HOTBAR_FIRST
+            }
+        );
+        assert_eq!(plan_hotbar_selection(&inv, 999), HotbarPlan::NotFound);
+        // Hotbar pleine, item en stockage → NoFreeSlot.
+        let mut inv2 = Inventory::new();
+        inv2.slots.resize(46, None);
+        for i in HOTBAR_FIRST..=HOTBAR_LAST {
+            inv2.slots[i] = Some(ItemStack { id: 1, count: 1 });
+        }
+        inv2.slots[STORAGE_FIRST] = Some(ItemStack { id: 9, count: 1 });
+        assert_eq!(plan_hotbar_selection(&inv2, 9), HotbarPlan::NoFreeSlot);
     }
 }
