@@ -27,3 +27,4 @@ mc-server/
 mc-server-1211/
 session.lock
 ender-agent/target/
+librebot-rs/metrics.json
