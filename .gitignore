@@ -29,3 +29,5 @@ session.lock
 ender-agent/target/
 librebot-rs/metrics.json
 librebot-rs/memory.json
+# Base SQLite runtime de ender-agent (artefact local)
+ender-agent/*.db

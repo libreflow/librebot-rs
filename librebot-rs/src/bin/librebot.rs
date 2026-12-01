@@ -35,7 +35,11 @@ async fn main() {
         cfg.host, cfg.port, cfg.username
     );
 
+    // Backoff exponentiel : délai doublé à chaque échec (cap 5 min), remis à
+    // zéro si la session précédente a tenu au moins 1 min (serveur sain).
+    let mut backoff = cfg.reconnect_secs.max(1);
     loop {
+        let session_start = std::time::Instant::now();
         match Bot::connect(&cfg.host, cfg.port, &cfg.username).await {
             Ok(bot) => {
                 librebot_rs::metrics::inc(&librebot_rs::metrics::SESSIONS);
@@ -49,11 +53,12 @@ async fn main() {
                 warn!("connexion impossible : {e}");
             }
         }
-        info!(
-            "reconnexion dans {} s (Ctrl-C pour arrêter)",
-            cfg.reconnect_secs
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(cfg.reconnect_secs)).await;
+        if session_start.elapsed().as_secs() >= 60 {
+            backoff = cfg.reconnect_secs.max(1);
+        }
+        info!("reconnexion dans {} s (Ctrl-C pour arrêter)", backoff);
+        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+        backoff = backoff.saturating_mul(2).min(300);
     }
 }
 

@@ -632,11 +632,11 @@ impl Bot {
         // 2) A* classique sur le monde chargé.
         match find_path(&self.world, start, goal, crate::path::MAX_EXPANSIONS) {
             Some(path) => {
-                self.path_waypoints = path.clone();
                 self.path = path
-                    .into_iter()
-                    .map(|(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
+                    .iter()
+                    .map(|&(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
                     .collect();
+                self.path_waypoints = path;
                 self.path_goal = Some(goal);
                 self.path_start = Some(start);
                 Some(self.path.len())
@@ -973,12 +973,12 @@ impl Bot {
                     .and_then(|g| find_path(&self.world, start, g, crate::path::MAX_EXPANSIONS));
                 match new_path {
                     Some(path) => {
-                        self.path_waypoints = path.clone();
-                        self.path_start = Some(start);
                         self.path = path
-                            .into_iter()
-                            .map(|(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
+                            .iter()
+                            .map(|&(px, _py, pz)| (px as f64 + 0.5, pz as f64 + 0.5))
                             .collect();
+                        self.path_waypoints = path;
+                        self.path_start = Some(start);
                     }
                     None => {
                         self.path.clear();

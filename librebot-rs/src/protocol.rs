@@ -229,6 +229,9 @@ pub struct Conn {
     stream: TcpStream,
     compression: Option<i32>,
     rbuf: Vec<u8>,
+    /// Octets déjà consommés en tête de `rbuf` — compaction paresseuse
+    /// (drain uniquement quand tout est lu ou au-delà de 8 Ko).
+    head: usize,
 }
 
 pub enum ReadOutcome {
@@ -242,6 +245,7 @@ impl Conn {
             stream,
             compression: None,
             rbuf: Vec::new(),
+            head: 0,
         }
     }
 
@@ -263,12 +267,24 @@ impl Conn {
     pub async fn read_packet(&mut self) -> std::io::Result<ReadOutcome> {
         loop {
             if let Some((frame, consumed)) =
-                try_parse_frame(&self.rbuf, self.compression.is_some())?
+                try_parse_frame(&self.rbuf[self.head..], self.compression.is_some())?
             {
-                self.rbuf.drain(..consumed);
+                self.head += consumed;
+                if self.head == self.rbuf.len() {
+                    self.rbuf.clear();
+                    self.head = 0;
+                } else if self.head >= 8192 {
+                    self.rbuf.drain(..self.head);
+                    self.head = 0;
+                }
                 let mut cur: &[u8] = &frame;
                 let id = decode_varint(&mut cur);
-                return Ok(ReadOutcome::Packet(id, cur.to_vec()));
+                // `frame` est déjà owned : on retire juste le varint d'ID en
+                // tête (memmove, pas d'allocation) au lieu de re-copier le corps.
+                let off = frame.len() - cur.len();
+                let mut body = frame;
+                body.drain(..off);
+                return Ok(ReadOutcome::Packet(id, body));
             }
             if self.fill().await? == 0 {
                 return Ok(ReadOutcome::Eof);
@@ -278,17 +294,21 @@ impl Conn {
 
     pub async fn send(&mut self, id: i32, body: &[u8]) -> std::io::Result<()> {
         crate::metrics::inc(&crate::metrics::PACKETS_OUT);
-        let mut payload = Vec::with_capacity(varint_len(id) + body.len());
-        write_varint(id, &mut payload);
-        payload.extend_from_slice(body);
-        let frame = match self.compression {
+        match self.compression {
             None => {
-                let mut f = Vec::with_capacity(varint_len(payload.len() as i32) + payload.len());
-                write_varint(payload.len() as i32, &mut f);
-                f.extend_from_slice(&payload);
-                f
+                // Taille totale connue à l'avance : on écrit l'en-tête
+                // (2 varints) puis le corps en deux write_all, zéro copie.
+                let payload_len = (varint_len(id) + body.len()) as i32;
+                let mut hdr = Vec::with_capacity(10);
+                write_varint(payload_len, &mut hdr);
+                write_varint(id, &mut hdr);
+                self.stream.write_all(&hdr).await?;
+                self.stream.write_all(body).await?;
             }
             Some(th) => {
+                let mut payload = Vec::with_capacity(varint_len(id) + body.len());
+                write_varint(id, &mut payload);
+                payload.extend_from_slice(body);
                 let mut f = Vec::new();
                 if (payload.len() as i32) < th {
                     write_varint(0, &mut f);
@@ -300,13 +320,12 @@ impl Conn {
                     write_varint(payload.len() as i32, &mut f);
                     f.extend_from_slice(&c);
                 }
-                let mut full = Vec::with_capacity(varint_len(f.len() as i32) + f.len());
-                write_varint(f.len() as i32, &mut full);
-                full.extend_from_slice(&f);
-                full
+                let mut hdr = Vec::with_capacity(5);
+                write_varint(f.len() as i32, &mut hdr);
+                self.stream.write_all(&hdr).await?;
+                self.stream.write_all(&f).await?;
             }
-        };
-        self.stream.write_all(&frame).await?;
+        }
         self.stream.flush().await
     }
 }
