@@ -33,7 +33,14 @@ impl Entities {
         let x = b.f64();
         let y = b.f64();
         let z = b.f64();
-        self.map.insert(id, Entity { id, kind, pos: [x, y, z] });
+        self.map.insert(
+            id,
+            Entity {
+                id,
+                kind,
+                pos: [x, y, z],
+            },
+        );
     }
 
     /// Paquet `remove_entities` (0x42) : count, puis les ids. Retourne les ids supprimés.
@@ -78,7 +85,14 @@ impl Entities {
         match self.map.get_mut(&id) {
             Some(e) => e.pos = [x, y, z],
             None => {
-                self.map.insert(id, Entity { id, kind: -1, pos: [x, y, z] });
+                self.map.insert(
+                    id,
+                    Entity {
+                        id,
+                        kind: -1,
+                        pos: [x, y, z],
+                    },
+                );
             }
         }
     }
@@ -93,7 +107,10 @@ impl Entities {
 
     /// Nombre d'entités de type `item` (drops) actuellement connues.
     pub fn count_items(&self) -> usize {
-        self.map.values().filter(|e| e.kind == ITEM_ENTITY_TYPE).count()
+        self.map
+            .values()
+            .filter(|e| e.kind == ITEM_ENTITY_TYPE)
+            .count()
     }
 
     /// Positions de toutes les entités `item` connues.

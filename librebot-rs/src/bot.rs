@@ -4,10 +4,10 @@
 use crate::entities::Entities;
 use crate::inventory::{window_click_body, Inventory};
 use crate::nbt;
+use crate::path::find_path;
 use crate::protocol::Conn;
 use crate::protocol::ReadOutcome::{Eof, Packet};
 use crate::protocol::{offline_uuid, write_string, Body, MC_VERSION, PROTOCOL_VERSION};
-use crate::path::find_path;
 use crate::world::World;
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -112,6 +112,9 @@ pub enum Event {
     Disconnected(String),
     Chat(String),
     Died,
+    /// Aucun paquet produisant un Event dans cet appel (rafale traitée en
+    /// interne, plafond 32 paquets) — la boucle appelante peut yield.
+    Idle,
 }
 
 pub struct Bot {
@@ -152,6 +155,8 @@ pub struct Bot {
     pub health: f32,
     /// true tant que l'écran de mort est affiché (respawn pas encore reçu).
     pub dead: bool,
+    /// Dernière sauvegarde périodique de metrics.json (faite dans tick()).
+    pub last_metrics_save: std::time::Instant,
 }
 
 impl Bot {
@@ -223,6 +228,8 @@ impl Bot {
                         air_confirmed: std::collections::HashSet::new(),
                         health: 20.0,
                         dead: false,
+                        last_metrics_save: std::time::Instant::now()
+                            - std::time::Duration::from_secs(30),
                     };
                     bot.configuration().await?;
                     return Ok(bot);
@@ -263,15 +270,15 @@ impl Bot {
                         .send(ids::config_s::SELECT_KNOWN_PACKS, &out)
                         .await?;
                     let mut settings = Vec::new();
-                    write_string("fr_FR", &mut settings);   // locale
-                    settings.push(8);                        // viewDistance (i8)
+                    write_string("fr_FR", &mut settings); // locale
+                    settings.push(8); // viewDistance (i8)
                     crate::protocol::write_varint(0, &mut settings); // chatFlags
-                    settings.push(1);                        // chatColors
-                    settings.push(0x7f);                     // skinParts (u8)
+                    settings.push(1); // chatColors
+                    settings.push(0x7f); // skinParts (u8)
                     crate::protocol::write_varint(1, &mut settings); // mainHand (1=right)
-                    settings.push(0);                        // enableTextFiltering
-                    settings.push(0);                        // enableServerListing
-                    // En 767: pas de particleStatus
+                    settings.push(0); // enableTextFiltering
+                    settings.push(0); // enableServerListing
+                                      // En 767: pas de particleStatus
                     self.conn.send(ids::config_s::SETTINGS, &settings).await?;
                 }
                 Packet(ids::config_c::FINISH, _) => {
@@ -291,8 +298,20 @@ impl Bot {
     }
 
     pub async fn play_turn(&mut self) -> std::io::Result<Event> {
+        // Plafond anti-freeze (régression 3005d38) : max 32 paquets par appel,
+        // puis on rend la main (Event::Idle). Sans ça, une rafale de paquets
+        // déjà bufferisés (spawn Aternos = centaines de chunks) est traitée
+        // en boucle interne sans jamais yield → freeze sans aucun log.
+        let mut n = 0u32;
         loop {
+            if n >= 32 {
+                return Ok(Event::Idle);
+            }
+            n += 1;
             let pkt = self.conn.read_packet().await?;
+            if let Packet(_, _) = &pkt {
+                crate::metrics::inc(&crate::metrics::PACKETS_IN);
+            }
             let debug = debug_enabled();
             if debug {
                 if let Packet(id, body) = &pkt {
@@ -318,7 +337,10 @@ impl Bot {
                 // chunk_batch_finished : répondre chunk_batch_received (float: desired chunks/tick en 767)
                 Packet(ids::play_c::CHUNK_BATCH_FINISHED, _) => {
                     let out = 64.0f32.to_be_bytes().to_vec();
-                    self.conn.send(ids::play_s::CHUNK_BATCH_RECEIVED, &out).await.ok();
+                    self.conn
+                        .send(ids::play_s::CHUNK_BATCH_RECEIVED, &out)
+                        .await
+                        .ok();
                     self.chunks_in_batch = 0;
                 }
                 Packet(ids::play_c::MAP_CHUNK, body) => {
@@ -326,10 +348,19 @@ impl Bot {
                     match self.world.apply_map_chunk(&body) {
                         Ok(()) => {
                             if debug {
-                                eprintln!("[chunk] OK ({} octets, {} chunks total)", body.len(), self.world.chunk_count());
+                                eprintln!(
+                                    "[chunk] OK ({} octets, {} chunks total)",
+                                    body.len(),
+                                    self.world.chunk_count()
+                                );
                             }
                         }
-                        Err(e) => eprintln!("[chunk] ERREUR ({} octets): {} — hex: {:02x?}", body.len(), e, &body[..body.len().min(60)]),
+                        Err(e) => eprintln!(
+                            "[chunk] ERREUR ({} octets): {} — hex: {:02x?}",
+                            body.len(),
+                            e,
+                            &body[..body.len().min(60)]
+                        ),
                     }
                 }
                 Packet(ids::play_c::UNLOAD_CHUNK, body) => {
@@ -533,7 +564,11 @@ impl Bot {
             if flags & 0x02 != 0 { cur[1] + y } else { y },
             if flags & 0x04 != 0 { cur[2] + z } else { z },
         ]);
-        self.yaw = if flags & 0x08 != 0 { self.yaw + yaw } else { yaw };
+        self.yaw = if flags & 0x08 != 0 {
+            self.yaw + yaw
+        } else {
+            yaw
+        };
         self.pitch = if flags & 0x10 != 0 {
             self.pitch + pitch
         } else {
@@ -546,7 +581,11 @@ impl Bot {
     /// A* jusq'à un bloc cible ; le chemin est suivi dans `tick`.
     pub async fn goto(&mut self, x: i32, y: i32, z: i32) -> Option<usize> {
         let p = self.pos?;
-        let start = (p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
+        let start = (
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        );
         let goal = (x, y, z);
         match find_path(&self.world, start, goal, crate::path::MAX_EXPANSIONS) {
             Some(path) => {
@@ -572,8 +611,7 @@ impl Bot {
 
     /// Drop d'item (entité `minecraft:item`) le plus proche, dans un rayon donné.
     pub fn nearest_drop(&self, radius: f64) -> Option<(i32, [f64; 3])> {
-        self.pos
-            .and_then(|p| self.entities.nearest_item(p, radius))
+        self.pos.and_then(|p| self.entities.nearest_item(p, radius))
     }
 
     /// Ramasse les drops d'items à proximité : se rend sur chaque entité `item`
@@ -599,16 +637,27 @@ impl Bot {
             );
             if let Some(p) = self.pos {
                 for (id, pos) in self.entities.item_positions() {
-                    let d = ((pos[0] - p[0]).powi(2) + (pos[1] - p[1]).powi(2) + (pos[2] - p[2]).powi(2)).sqrt();
-                    eprintln!("[entities] item #{id} à {d:.1} blocs ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
+                    let d = ((pos[0] - p[0]).powi(2)
+                        + (pos[1] - p[1]).powi(2)
+                        + (pos[2] - p[2]).powi(2))
+                    .sqrt();
+                    eprintln!(
+                        "[entities] item #{id} à {d:.1} blocs ({:.1}, {:.1}, {:.1})",
+                        pos[0], pos[1], pos[2]
+                    );
                 }
             }
         }
         let mut got = 0;
         for _ in 0..10 {
-            let Some((id, pos)) = self.nearest_drop(radius) else { break };
+            let Some((id, pos)) = self.nearest_drop(radius) else {
+                break;
+            };
             if dbg {
-                eprintln!("[entities] drop #{id} en ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
+                eprintln!(
+                    "[entities] drop #{id} en ({:.1}, {:.1}, {:.1})",
+                    pos[0], pos[1], pos[2]
+                );
             }
             let (tx, ty, tz) = (
                 pos[0].floor() as i32,
@@ -727,7 +776,8 @@ impl Bot {
     pub async fn drain_packets(&mut self) {
         // Lire jusqu'à 300 paquets ou timeout de 50ms sans données
         for _ in 0..300 {
-            match tokio::time::timeout(std::time::Duration::from_millis(50), self.play_turn()).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), self.play_turn()).await
+            {
                 Ok(Ok(_)) => continue,
                 Ok(Err(_)) => break,
                 Err(_) => break, // timeout = plus rien en attente
@@ -736,6 +786,13 @@ impl Bot {
     }
 
     pub async fn tick(&mut self, dt: f64) -> std::io::Result<()> {
+        // Sauvegarde périodique des métriques (toutes les 60 s) — dans tick(),
+        // appelé aussi pendant les longues missions, pour ne rien perdre en cas
+        // de crash/kill du process.
+        if self.last_metrics_save.elapsed().as_secs() >= 60 {
+            crate::metrics::save_to_file();
+            self.last_metrics_save = std::time::Instant::now();
+        }
         let Some(p) = self.pos else { return Ok(()) };
         let mut pos = p;
         let mut moved = false;
@@ -755,7 +812,8 @@ impl Bot {
                 let cx = nx.floor() as i32;
                 let cz = nz.floor() as i32;
                 let fy = (pos[1] + 0.01).floor() as i32;
-                let blocked = self.world.is_solid(cx, fy, cz) || self.world.is_solid(cx, fy + 1, cz);
+                let blocked =
+                    self.world.is_solid(cx, fy, cz) || self.world.is_solid(cx, fy + 1, cz);
                 if !blocked {
                     pos[0] = nx;
                     pos[2] = nz;
@@ -846,8 +904,8 @@ impl Bot {
                     cur[2].floor() as i32,
                 );
                 let goal = self.path_goal;
-                let new_path =
-                    goal.and_then(|g| find_path(&self.world, start, g, crate::path::MAX_EXPANSIONS));
+                let new_path = goal
+                    .and_then(|g| find_path(&self.world, start, g, crate::path::MAX_EXPANSIONS));
                 match new_path {
                     Some(path) => {
                         self.path = path
@@ -952,12 +1010,10 @@ fn skip_recipe_data(b: &mut Body, rtype: i32) -> bool {
             let _category = b.varint();
             let w = b.varint().max(0) as usize;
             let h = b.varint().max(0) as usize;
-            (0..w.saturating_mul(h)).all(|_| skip_ingredient(b))
-                && skip_slot(b)
-                && {
-                    let _show_notification = b.bool();
-                    true
-                }
+            (0..w.saturating_mul(h)).all(|_| skip_ingredient(b)) && skip_slot(b) && {
+                let _show_notification = b.bool();
+                true
+            }
         }
         1 => {
             // crafting_shapeless : group, category, n ingrédients, résultat
@@ -1034,7 +1090,8 @@ fn parse_player_chat(body: &[u8]) -> Option<String> {
         b.take(n * 8);
     }
     let _chat_type_id = b.varint();
-    let sender = nbt::parse(&mut b.0).map(|n| nbt::text(&n))
+    let sender = nbt::parse(&mut b.0)
+        .map(|n| nbt::text(&n))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "?".into());
     if b.bool() {

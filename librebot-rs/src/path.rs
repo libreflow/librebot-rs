@@ -18,7 +18,9 @@ fn key(f: f64) -> u64 {
 /// Cellule liquide (le bot ne nage pas : on évite de pathfinder dans l'eau/la lave).
 fn is_liquid(world: &World, x: i32, y: i32, z: i32) -> bool {
     matches!(
-        world.block_state(x, y, z).map(crate::blocks_gen::block_name),
+        world
+            .block_state(x, y, z)
+            .map(crate::blocks_gen::block_name),
         Some("water") | Some("lava")
     )
 }
@@ -49,9 +51,7 @@ fn neighbors(world: &World, n: Node) -> Vec<(Node, f64)> {
         // Chutes jusqu'à 3 blocs.
         for dy in 1..=3 {
             let y = n.1 - dy;
-            if walkable(world, x, y, z)
-                && (y + 1..n.1).all(|yy| !world.is_solid(x, yy, z))
-            {
+            if walkable(world, x, y, z) && (y + 1..n.1).all(|yy| !world.is_solid(x, yy, z)) {
                 out.push(((x, y, z), 1.0 + 0.3 * dy as f64));
             }
         }
@@ -60,9 +60,7 @@ fn neighbors(world: &World, n: Node) -> Vec<(Node, f64)> {
 }
 
 fn heuristic(n: Node, goal: Node) -> f64 {
-    (n.0 - goal.0).abs() as f64
-        + (n.2 - goal.2).abs() as f64
-        + (n.1 - goal.1).abs() as f64 * 1.1
+    (n.0 - goal.0).abs() as f64 + (n.2 - goal.2).abs() as f64 + (n.1 - goal.1).abs() as f64 * 1.1
 }
 
 /// Chemin du `start` (exclu) au `goal` (inclus). `None` si introuvable ou budget dépassé.

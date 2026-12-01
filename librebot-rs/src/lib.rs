@@ -4,6 +4,8 @@ pub mod config;
 pub mod entities;
 pub mod inventory;
 pub mod items_gen;
+pub mod log;
+pub mod metrics;
 pub mod mission;
 pub mod nbt;
 pub mod path;

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt
+      - name: cargo fmt --check
+        working-directory: librebot-rs
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (-D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - name: cargo clippy --all-targets -- -D warnings
+        working-directory: librebot-rs
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: tests (unitaires + integration mock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: cargo test --all-targets
+        working-directory: librebot-rs
+        run: cargo test --all-targets -- --nocapture
+
+  audit:
+    name: cargo audit (vulnerabilites)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        working-directory: librebot-rs
+        run: cargo audit
+
+  deny:
+    name: cargo deny (licences / duplications)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo deny check
+        working-directory: librebot-rs
+        run: cargo deny check
+
+  coverage:
+    name: couverture (llvm-cov, seuil 60% bloquant)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: llvm-tools
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      # Baseline mesurée 2026-12-01 (branche v2) : 63,9% lignes globales (protocol 93%,
+      # path 90% ; mission.rs ~1% car piloté par le E2E, pas les tests unitaires).
+      # Le seuil monte à chaque progrès ; ne jamais le baisser.
+      - name: cargo llvm-cov (rapport lcov + seuil bloquant)
+        working-directory: librebot-rs
+        run: cargo llvm-cov --all-targets --lcov --output-path lcov.info --fail-under-lines 60
+      - name: resume couverture
+        working-directory: librebot-rs
+        run: cargo llvm-cov report --summary-only

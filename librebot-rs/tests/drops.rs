@@ -18,7 +18,9 @@ async fn ramassage_drop_item() {
     let server = tokio::spawn(async move {
         let mut conn = prologue(listener).await;
         conn.send(0x2b, &login_body(7)).await.unwrap();
-        conn.send(0x27, &floor_chunk_body(0, 0, None)).await.unwrap();
+        conn.send(0x27, &floor_chunk_body(0, 0, None))
+            .await
+            .unwrap();
         conn.send(0x40, &position_body(2.5, -50.0, 0.5, 100))
             .await
             .unwrap();
@@ -27,9 +29,12 @@ async fn ramassage_drop_item() {
 
         // Drop d'item à 3 blocs du spawn du bot (sur le sol en -63)
         let drop_id = 4242;
-        conn.send(0x01, &spawn_entity_body(drop_id, ITEM_ENTITY_TYPE, 5.5, -63.0, 0.5))
-            .await
-            .unwrap();
+        conn.send(
+            0x01,
+            &spawn_entity_body(drop_id, ITEM_ENTITY_TYPE, 5.5, -63.0, 0.5),
+        )
+        .await
+        .unwrap();
 
         // Lire les mouvements du bot ; quand il est assez proche du drop,
         // le serveur confirme le ramassage.

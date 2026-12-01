@@ -19,17 +19,28 @@ pub struct Paletted {
 
 impl Paletted {
     /// `idx` : ordre Y*(256) + Z*(16) + X dans la section.
+    /// Robuste : jamais de panic ni de shift overflow, même sur un chunk
+    /// malformé (bits >= 32, data tronquée, idx hors limites) — regression
+    /// trouvée par l'E2E (panic "shift left with overflow" en phase_wood).
     pub fn get(&self, idx: usize, _count: usize) -> u32 {
         if let Some(v) = self.single {
             return v;
         }
-        if self.bits == 0 || self.data.is_empty() {
+        let bits = self.bits as usize;
+        if bits == 0 || self.data.is_empty() {
             return 0;
         }
-        let epl = (64 / self.bits as usize).max(1);
-        let long = self.data[idx / epl];
-        let shift = (idx % epl) * self.bits as usize;
-        let value = (long >> shift) as u32 & ((1u32 << self.bits) - 1);
+        let epl = (64 / bits).max(1);
+        let Some(&long) = self.data.get(idx / epl) else {
+            return 0;
+        };
+        let shift = ((idx % epl) * bits).min(63);
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let value = ((long >> shift) & mask) as u32;
         if self.palette.is_empty() {
             value
         } else {
@@ -227,7 +238,12 @@ fn read_paletted(b: &mut Body, count: usize) -> std::io::Result<Paletted> {
         }
     }
     let epl = if bits >= 64 { 1 } else { 64 / bits as usize };
-    if epl == 0 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bits invalide")); }
+    if epl == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bits invalide",
+        ));
+    }
     let longs = count.div_ceil(epl);
     let mut data = Vec::with_capacity(longs);
     for _ in 0..longs {
@@ -249,6 +265,49 @@ pub fn varint(buf: &mut &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Régression E2E (découverte 2026-12-01) : un Paletted malformé
+    /// (bits >= 32, data tronquée, idx hors limites) ne doit JAMAIS paniquer
+    /// ("attempt to shift left with overflow" en debug).
+    #[test]
+    fn regression_paletted_get_borne_toujours() {
+        // bits = 32 (palette globale / chunk malformé)
+        let p = Paletted {
+            single: None,
+            palette: vec![],
+            data: vec![u64::MAX; 8],
+            bits: 32,
+        };
+        let _ = p.get(0, 4096);
+        let _ = p.get(4095, 4096);
+        // bits = 64
+        let p = Paletted {
+            single: None,
+            palette: vec![],
+            data: vec![u64::MAX; 8],
+            bits: 64,
+        };
+        let _ = p.get(0, 4096);
+        // data tronquée : idx hors limites → 0, sans panic
+        let mut palette = vec![0u32; 11];
+        palette[0b1010] = 99; // l'index 10 pointe vers 99 dans la palette
+        let p = Paletted {
+            single: None,
+            palette,
+            data: vec![0b1010u64],
+            bits: 4,
+        };
+        assert_eq!(p.get(100_000, 4096), 0);
+        assert_eq!(p.get(0, 4096), 99); // value=0b1010 → palette[10] = 99
+                                        // single value court-circuite tout
+        let p = Paletted {
+            single: Some(42),
+            palette: vec![],
+            data: vec![],
+            bits: 0,
+        };
+        assert_eq!(p.get(0, 4096), 42);
+    }
 
     /// Corps d'un paquet map_chunk minimal : sol de stone en y=MIN_Y (section 0).
     fn map_chunk_body(cx: i32, cz: i32) -> Vec<u8> {
@@ -334,7 +393,10 @@ mod tests {
         body.extend_from_slice(&7i32.to_be_bytes()); // chunkX = 7
         w.apply_unload_chunk(&body);
         assert!(!w.has_chunk(7, 3), "le chunk (7,3) doit être supprimé");
-        assert!(w.has_chunk(3, 7), "le chunk (3,7) ne doit PAS être supprimé");
+        assert!(
+            w.has_chunk(3, 7),
+            "le chunk (3,7) ne doit PAS être supprimé"
+        );
     }
 
     #[test]
@@ -391,7 +453,12 @@ mod tests {
             !crate::path::walkable(&w, 0, MIN_Y + 1, 0),
             "une cellule d'eau ne doit pas être walkable"
         );
-        w.set_block_state(0, MIN_Y + 1, 0, blocks_gen::block_state_by_name("air").unwrap());
+        w.set_block_state(
+            0,
+            MIN_Y + 1,
+            0,
+            blocks_gen::block_state_by_name("air").unwrap(),
+        );
         assert!(crate::path::walkable(&w, 0, MIN_Y + 1, 0));
     }
 
@@ -400,7 +467,10 @@ mod tests {
         let mut w = World::new();
         w.apply_map_chunk(&map_chunk_body(0, 0)).unwrap();
         // map_chunk_body met l'état 1 (stone) en section 0
-        assert_eq!(w.find_block_named(2, MIN_Y, 2, 32, "stone"), Some((0, MIN_Y, 0)));
+        assert_eq!(
+            w.find_block_named(2, MIN_Y, 2, 32, "stone"),
+            Some((0, MIN_Y, 0))
+        );
         assert_eq!(w.find_block_named(0, MIN_Y, 0, 32, "bedrock"), None);
         // Hors des chunks chargés : rien
         assert_eq!(w.find_block_named(1000, MIN_Y, 1000, 64, "stone"), None);

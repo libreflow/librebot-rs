@@ -2,9 +2,28 @@
 java25/
 mc-server/
 mc-server-1211/
+mc-server-flat/
 target/
 *.zip
 *.exe
+
+# Fichiers d'execution / etat local (jamais de secrets ni de logs dans git)
+*.log
+bot_state.json
+chunk.bin
 nul
-config.json
 session.lock
+config.json
+config.*.json
+!config.example.json
+*.bak
+
+# Logs rotatifs tracing (bot.YYYY-MM-DD) et dossiers de run
+librebot-rs/logs/
+librebot-rs/crash-*.log
+# Serveur Minecraft local (artefacts, monde, jars)
+mc-server-flat/
+mc-server/
+mc-server-1211/
+session.lock
+ender-agent/target/

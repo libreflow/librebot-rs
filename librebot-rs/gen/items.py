@@ -17,7 +17,7 @@ rows.sort()
 TEMPLATE = '''//! Généré depuis minecraft-data (items.json 1.21.1).
 //! Ne pas éditer à la main : relancer gen/items.py.
 
-pub const MC_ITEMS: [(i32, &str); {n}] = [
+pub static MC_ITEMS: [(i32, &str); {n}] = [
 {entries}
 ];
 

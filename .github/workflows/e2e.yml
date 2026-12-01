@@ -1,0 +1,41 @@
+name: E2E (serveur vanilla local)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-flat:
+    name: E2E flat (60 s)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: run E2E flat (serveur vanilla + bot 60 s)
+        run: bash scripts/e2e.sh 60 flat
+        env:
+          JAVA: java
+
+  e2e-normal:
+    name: E2E monde normal seed 42 (120 s, couvre phase bois/minage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: run E2E monde normal seed fixe
+        run: bash scripts/e2e.sh 120 default 42
+        env:
+          JAVA: java

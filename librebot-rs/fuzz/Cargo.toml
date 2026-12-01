@@ -1,0 +1,36 @@
+[package]
+name = "librebot-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+librebot-rs = { path = ".." }
+
+# Propre workspace : ce crate n'est build que par cargo-fuzz (nightly).
+[workspace]
+
+[[bin]]
+name = "fuzz_parse_frame"
+path = "fuzz_targets/fuzz_parse_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nbt"
+path = "fuzz_targets/fuzz_nbt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_body"
+path = "fuzz_targets/fuzz_body.rs"
+test = false
+doc = false
+bench = false

@@ -127,9 +127,8 @@ impl Inventory {
         let storage = (STORAGE_FIRST..HOTBAR_FIRST).filter(|&i| i < self.slots.len());
         let hotbar_set = HOTBAR_FIRST..=HOTBAR_LAST;
         let storage_set = STORAGE_FIRST..HOTBAR_FIRST;
-        let rest = (0..self.slots.len()).filter(|&i| {
-            !hotbar_set.contains(&i) && !storage_set.contains(&i)
-        });
+        let rest = (0..self.slots.len())
+            .filter(|&i| !hotbar_set.contains(&i) && !storage_set.contains(&i));
         hotbar
             .chain(storage)
             .chain(rest)

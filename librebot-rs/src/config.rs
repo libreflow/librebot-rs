@@ -24,7 +24,12 @@ impl Default for Config {
 impl Config {
     /// Charge `config.json` si présent (host, port, username, reconnectSecs),
     /// puis applique les surcharges `--host`, `--port`, `--username`.
-    pub fn load(path: &Path, host: Option<&str>, port: Option<u16>, username: Option<&str>) -> Self {
+    pub fn load(
+        path: &Path,
+        host: Option<&str>,
+        port: Option<u16>,
+        username: Option<&str>,
+    ) -> Self {
         let mut c = Config::default();
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Some(v) = json_field(&raw, "host") {

@@ -2,14 +2,24 @@
 name = "librebot-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Bot Minecraft Java Edition autonome en Rust (client protocole natif, zérot dépendance à Node)"
+description = "Bot Minecraft Java Edition autonome en Rust (client protocole natif, zéro dépendance à Node)"
 license = "MIT"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 flate2 = "1"
 md-5 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
+tracing-appender = "0.2"
+
+[dev-dependencies]
+proptest = "1"
 
 [profile.release]
 lto = true
 strip = true
+
+# Le crate fuzz/ (cargo-fuzz, nightly) a son propre workspace (voir fuzz/Cargo.toml).
+[workspace]
+members = ["."]

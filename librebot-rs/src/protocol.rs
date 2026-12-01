@@ -36,9 +36,8 @@ pub fn varint_len(v: i32) -> usize {
 }
 
 pub fn write_position(x: i32, y: i32, z: i32, out: &mut Vec<u8>) {
-    let v: i64 = ((x as i64 & 0x3FFFFFF) << 38)
-        | ((z as i64 & 0x3FFFFFF) << 12)
-        | (y as i64 & 0xFFF);
+    let v: i64 =
+        ((x as i64 & 0x3FFFFFF) << 38) | ((z as i64 & 0x3FFFFFF) << 12) | (y as i64 & 0xFFF);
     out.extend_from_slice(&v.to_be_bytes());
 }
 
@@ -93,7 +92,9 @@ impl<'a> Body<'a> {
         decode_varint(&mut self.0)
     }
     pub fn u8(&mut self) -> u8 {
-        if self.0.is_empty() { return 0; }
+        if self.0.is_empty() {
+            return 0;
+        }
         let b = self.0[0];
         self.0 = &self.0[1..];
         b
@@ -102,7 +103,11 @@ impl<'a> Body<'a> {
         self.u16() as i16
     }
     pub fn u16(&mut self) -> u16 {
-        if self.0.len() < 2 { let v = self.0.first().copied().unwrap_or(0) as u16; self.0 = &self.0[self.0.len().min(1)..]; return v; }
+        if self.0.len() < 2 {
+            let v = self.0.first().copied().unwrap_or(0) as u16;
+            self.0 = &self.0[self.0.len().min(1)..];
+            return v;
+        }
         let mut b = [0u8; 2];
         b.copy_from_slice(&self.0[..2]);
         self.0 = &self.0[2..];
@@ -112,14 +117,20 @@ impl<'a> Body<'a> {
         self.u8() != 0
     }
     pub fn i32(&mut self) -> i32 {
-        if self.0.len() < 4 { self.0 = &self.0[self.0.len()..]; return 0; }
+        if self.0.len() < 4 {
+            self.0 = &self.0[self.0.len()..];
+            return 0;
+        }
         let mut b = [0u8; 4];
         b.copy_from_slice(&self.0[..4]);
         self.0 = &self.0[4..];
         i32::from_be_bytes(b)
     }
     pub fn i64(&mut self) -> i64 {
-        if self.0.len() < 8 { self.0 = &self.0[self.0.len()..]; return 0; }
+        if self.0.len() < 8 {
+            self.0 = &self.0[self.0.len()..];
+            return 0;
+        }
         let mut b = [0u8; 8];
         b.copy_from_slice(&self.0[..8]);
         self.0 = &self.0[8..];
@@ -150,7 +161,9 @@ impl<'a> Body<'a> {
 
 /// Essaie d'extraire une trame complète du tampon. Renvoie (trame décompressée, octets consommés).
 /// `None` = données insuffisantes pour l'instant.
-fn try_parse_frame(buf: &[u8], compressed: bool) -> std::io::Result<Option<(Vec<u8>, usize)>> {
+/// Parse une trame complète (VarInt de longueur + payload, décompression zlib si `compressed`).
+/// Pur parser, jamais de panic — `pub` pour le fuzzing (cargo-fuzz) et les tests de robustesse.
+pub fn try_parse_frame(buf: &[u8], compressed: bool) -> std::io::Result<Option<(Vec<u8>, usize)>> {
     let mut cur = buf;
     let len = match decode_varint_exact(&mut cur) {
         Some(v) => v as usize,
@@ -249,7 +262,9 @@ impl Conn {
 
     pub async fn read_packet(&mut self) -> std::io::Result<ReadOutcome> {
         loop {
-            if let Some((frame, consumed)) = try_parse_frame(&self.rbuf, self.compression.is_some())? {
+            if let Some((frame, consumed)) =
+                try_parse_frame(&self.rbuf, self.compression.is_some())?
+            {
                 self.rbuf.drain(..consumed);
                 let mut cur: &[u8] = &frame;
                 let id = decode_varint(&mut cur);
@@ -262,6 +277,7 @@ impl Conn {
     }
 
     pub async fn send(&mut self, id: i32, body: &[u8]) -> std::io::Result<()> {
+        crate::metrics::inc(&crate::metrics::PACKETS_OUT);
         let mut payload = Vec::with_capacity(varint_len(id) + body.len());
         write_varint(id, &mut payload);
         payload.extend_from_slice(body);

@@ -1,0 +1,6 @@
+# Les tests peuvent unwrap/expect librement
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# Seuil de taille avant que clippy ne rale (le code legacy a de grosses fonctions)
+too-many-arguments-threshold = 12
+type-complexity-threshold = 500
