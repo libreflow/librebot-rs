@@ -1,6 +1,8 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+use librebot_rs::protocol::decode_varint;
+
 fn varint(mut n: i32, out: &mut Vec<u8>) {
     loop {
         let b = (n & 0x7F) as u8;
@@ -49,29 +51,21 @@ fn main() {
                     .collect::<Vec<_>>()
                     .join(" ")
             );
-            let data = &buf[..n];
-            let mut i = 0;
-            loop {
-                let b = data[i];
-                i += 1;
-                if b & 0x80 == 0 {
-                    break;
-                }
+            let data: &[u8] = &buf[..n];
+            // Parse borné : curseur sur &[u8], decode_varint réutilisé et
+            // slice via get() — jamais d'index direct data[i] ni data[i..i+len].
+            let mut cur: &[u8] = data;
+            let _frame_len = decode_varint(&mut cur); // longueur de la trame
+            let _packet_id = decode_varint(&mut cur); // id du paquet (0 = réponse status)
+            let len = decode_varint(&mut cur).max(0) as usize; // longueur de la chaîne JSON
+            match cur.get(..len) {
+                Some(j) => println!("JSON: {}", String::from_utf8_lossy(j)),
+                None => println!(
+                    "JSON tronqué : {} octets disponibles, {} annoncés",
+                    cur.len(),
+                    len
+                ),
             }
-            i += 1; // packet id
-            let mut len = 0i32;
-            let mut shift = 0;
-            loop {
-                let b = data[i];
-                i += 1;
-                len |= ((b & 0x7F) as i32) << shift;
-                shift += 7;
-                if b & 0x80 == 0 {
-                    break;
-                }
-            }
-            let json = String::from_utf8_lossy(&data[i..i + len as usize]);
-            println!("JSON: {}", json);
         }
         Err(e) => println!("Erreur lecture: {}", e),
     }

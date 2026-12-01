@@ -12,6 +12,8 @@ use tokio::net::TcpStream;
 pub const PROTOCOL_VERSION: i32 = 767;
 pub const MC_VERSION: &str = "1.21.1";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Plafond de la taille décompressée d'une trame (anti zip-bomb) : 32 Mo.
+const MAX_DECOMPRESSED: usize = 32 * 1024 * 1024;
 
 pub fn write_varint(v: i32, out: &mut Vec<u8>) {
     let mut u = v as u32;
@@ -166,38 +168,64 @@ impl<'a> Body<'a> {
 pub fn try_parse_frame(buf: &[u8], compressed: bool) -> std::io::Result<Option<(Vec<u8>, usize)>> {
     let mut cur = buf;
     let len = match decode_varint_exact(&mut cur) {
-        Some(v) => v as usize,
+        Some(v) => v,
         None => return Ok(None),
     };
-    if len == 0 || len > MAX_FRAME {
+    // Longueur de trame négative ou au-delà du plafond : trame invalide.
+    if len <= 0 || len as usize > MAX_FRAME {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("taille de trame invalide: {}", len),
+            format!("taille de trame invalide: {len}"),
         ));
     }
+    let len = len as usize;
     if cur.len() < len {
         return Ok(None);
     }
-    let (raw, consumed) = cur.split_at(len);
-    let consumed = buf.len() - consumed.len();
+    let (raw, rest) = cur.split_at(len);
+    let consumed = buf.len() - rest.len();
     let data = if !compressed {
         raw.to_vec()
     } else {
         let mut c: &[u8] = raw;
+        // La trame est complète : un varint data_len tronqué ou malformé
+        // est une erreur (InvalidData), pas un "données insuffisantes".
         let data_len = match decode_varint_exact(&mut c) {
-            Some(v) => v as usize,
-            None => return Ok(None),
+            Some(v) => v,
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "varint data_len tronqué dans une trame complète",
+                ));
+            }
         };
+        // data_len négatif ou au-delà du plafond 32 Mo : Err immédiat
+        // (aucune allocation, aucune décompression).
+        if data_len < 0 || data_len as usize > MAX_DECOMPRESSED {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("taille décompressée invalide: {data_len}"),
+            ));
+        }
+        let data_len = data_len as usize;
         if data_len == 0 {
+            // data_len = 0 → le payload n'est pas compressé.
             c.to_vec()
         } else {
-            let mut z = ZlibDecoder::new(c);
-            let mut out = Vec::with_capacity(data_len);
-            z.read_to_end(&mut out)?;
+            // Anti zip-bomb : on ne lit jamais plus de data_len + 1 octets
+            // décompressés (Read::take) et on n'alloue PAS d'après data_len
+            // (Vec::new, croissance naturelle bornée par le take).
+            let mut out = Vec::new();
+            ZlibDecoder::new(c)
+                .take(data_len as u64 + 1)
+                .read_to_end(&mut out)?;
             if out.len() != data_len {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "taille décompressée incohérente",
+                    format!(
+                        "taille décompressée incohérente: attendu {data_len}, obtenu {}",
+                        out.len()
+                    ),
                 ));
             }
             out
@@ -206,6 +234,8 @@ pub fn try_parse_frame(buf: &[u8], compressed: bool) -> std::io::Result<Option<(
     Ok(Some((data, consumed)))
 }
 
+/// VarInt strict : `None` si le buffer est tronqué OU si le 5e octet a le
+/// bit de continuation (varint de plus de 32 bits → malformé).
 fn decode_varint_exact(buf: &mut &[u8]) -> Option<i32> {
     let mut num: i32 = 0;
     for i in 0..5 {
@@ -218,8 +248,12 @@ fn decode_varint_exact(buf: &mut &[u8]) -> Option<i32> {
         if b & 0x80 == 0 {
             return Some(num);
         }
+        if i == 4 {
+            // 5e octet avec bit de continuation : varint > 32 bits, rejeté.
+            return None;
+        }
     }
-    Some(num)
+    None
 }
 
 /// Connexion TCP Minecraft : lecture/écriture de trames avec compression optionnelle.
@@ -309,21 +343,29 @@ impl Conn {
                 let mut payload = Vec::with_capacity(varint_len(id) + body.len());
                 write_varint(id, &mut payload);
                 payload.extend_from_slice(body);
-                let mut f = Vec::new();
                 if (payload.len() as i32) < th {
-                    write_varint(0, &mut f);
-                    f.extend_from_slice(&payload);
+                    // Sous le seuil : pas de compression (data_len = 0).
+                    // On écrit l'en-tête (longueur trame + varint 0) puis le
+                    // payload directement : aucune copie payload → buffer
+                    // intermédiaire.
+                    let mut hdr = Vec::with_capacity(6);
+                    write_varint((1 + payload.len()) as i32, &mut hdr);
+                    hdr.push(0); // data_len = 0 → non compressé
+                    self.stream.write_all(&hdr).await?;
+                    self.stream.write_all(&payload).await?;
                 } else {
                     let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
                     z.write_all(&payload)?;
                     let c = z.finish()?;
-                    write_varint(payload.len() as i32, &mut f);
-                    f.extend_from_slice(&c);
+                    let mut hdr = Vec::with_capacity(10);
+                    write_varint(
+                        (varint_len(payload.len() as i32) + c.len()) as i32,
+                        &mut hdr,
+                    );
+                    write_varint(payload.len() as i32, &mut hdr);
+                    self.stream.write_all(&hdr).await?;
+                    self.stream.write_all(&c).await?;
                 }
-                let mut hdr = Vec::with_capacity(5);
-                write_varint(f.len() as i32, &mut hdr);
-                self.stream.write_all(&hdr).await?;
-                self.stream.write_all(&f).await?;
             }
         }
         self.stream.flush().await
@@ -367,5 +409,119 @@ mod tests {
         assert_eq!(body.string(), "salut");
         assert!(body.bool());
         assert!(body.0.is_empty());
+    }
+
+    /// Construit une trame (varint longueur + payload).
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        write_varint(payload.len() as i32, &mut f);
+        f.extend_from_slice(payload);
+        f
+    }
+
+    #[test]
+    fn trame_compressee_data_len_negatif_err_sans_panic() {
+        // len = 8, payload = varint(-1) + 3 octets de remplissage.
+        let mut payload = Vec::new();
+        write_varint(-1, &mut payload);
+        payload.extend_from_slice(&[0, 0, 0]);
+        let f = frame(&payload);
+        let err = try_parse_frame(&f, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trame_compressee_data_len_trop_grand_err_immediat() {
+        // data_len = 500 Mo > plafond 32 Mo : Err sans allouer ni décompresser.
+        let mut payload = Vec::new();
+        write_varint(500_000_000, &mut payload);
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+        let f = frame(&payload);
+        let err = try_parse_frame(&f, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("500000000"));
+    }
+
+    #[test]
+    fn trame_complete_mais_data_len_tronque_err() {
+        // Trame complète (len = 1) mais varint data_len = [0x80] tronqué :
+        // Err(InvalidData), pas Ok(None).
+        let f = vec![0x01, 0x80];
+        let err = try_parse_frame(&f, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        // En mode non compressé, la même trame est un payload brut valide.
+        let (data, consumed) = try_parse_frame(&f, false).unwrap().unwrap();
+        assert_eq!(data, vec![0x80]);
+        assert_eq!(consumed, 2);
+    }
+
+    #[test]
+    fn trame_longueur_negative_err() {
+        let mut f = Vec::new();
+        write_varint(-1, &mut f);
+        let err = try_parse_frame(&f, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn varint_exact_rejette_5e_octet_avec_continuation() {
+        // 5 octets à continuation : varint > 32 bits → None.
+        let mut s: &[u8] = &[0x80, 0x80, 0x80, 0x80, 0x80];
+        assert_eq!(decode_varint_exact(&mut s), None);
+        // 5 octets sans continuation au 5e → accepté (valeur négative).
+        let mut s: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+        assert_eq!(decode_varint_exact(&mut s), Some(-1));
+        // Buffer tronqué → None.
+        let mut s: &[u8] = &[0x80];
+        assert_eq!(decode_varint_exact(&mut s), None);
+    }
+
+    #[test]
+    fn trame_compressee_roundtrip() {
+        // payload = varint(id) + corps
+        let mut payload = Vec::new();
+        write_varint(0x2F, &mut payload);
+        payload.extend_from_slice(b"hello");
+        // Branche non compressée (data_len = 0).
+        let mut raw = Vec::new();
+        write_varint(0, &mut raw);
+        raw.extend_from_slice(&payload);
+        let f = frame(&raw);
+        let (data, consumed) = try_parse_frame(&f, true).unwrap().unwrap();
+        assert_eq!(data, payload);
+        assert_eq!(consumed, f.len());
+        // Branche compressée (zlib).
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&payload).unwrap();
+        let c = z.finish().unwrap();
+        let mut raw = Vec::new();
+        write_varint(payload.len() as i32, &mut raw);
+        raw.extend_from_slice(&c);
+        let f = frame(&raw);
+        let (data, consumed) = try_parse_frame(&f, true).unwrap().unwrap();
+        assert_eq!(data, payload);
+        assert_eq!(consumed, f.len());
+        // Dernier octet manquant → données insuffisantes, pas d'erreur.
+        assert!(try_parse_frame(&f[..f.len() - 1], true).unwrap().is_none());
+        // data_len décompressé incohérent → Err.
+        let mut bad = Vec::new();
+        write_varint(999, &mut bad); // annonce 999 octets décompressés
+        bad.extend_from_slice(&c); // n'en produit que 6
+        let f = frame(&bad);
+        let err = try_parse_frame(&f, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trame_non_compressee_roundtrip() {
+        let mut payload = Vec::new();
+        write_varint(0, &mut payload);
+        payload.extend_from_slice(b"\x01\x02");
+        let f = frame(&payload);
+        let (data, consumed) = try_parse_frame(&f, false).unwrap().unwrap();
+        assert_eq!(data, payload);
+        assert_eq!(consumed, f.len());
+        // Trame incomplète → Ok(None).
+        assert!(try_parse_frame(&f[..1], false).unwrap().is_none());
     }
 }

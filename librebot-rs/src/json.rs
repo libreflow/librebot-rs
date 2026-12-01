@@ -69,7 +69,10 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Num(n) => {
-                if n.is_finite() && n.fract() == 0.0 && n.abs() < 9.0e15 {
+                if !n.is_finite() {
+                    // NaN/±inf ne sont pas du JSON valide : sérialisés en null.
+                    out.push_str("null");
+                } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
                     out.push_str(&format!("{}", *n as i64));
                 } else {
                     out.push_str(&format!("{n}"));
@@ -126,6 +129,8 @@ impl std::fmt::Display for Json {
     }
 }
 
+/// Sérialise une chaîne JSON : les caractères de contrôle (< 0x20) sont
+/// échappés en `\u00XX` (ils ne sont jamais écrits tels quels dans la sortie).
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -146,6 +151,10 @@ struct Parser<'a> {
     b: &'a [u8],
     i: usize,
 }
+
+/// Profondeur maximale d'imbrication (objets/tableaux) : au-delà, le parse
+/// échoue au lieu de saturer la pile par récursion.
+const MAX_DEPTH: usize = 128;
 
 impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
@@ -179,11 +188,21 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self) -> Result<Json, String> {
+        self.value_depth(0)
+    }
+
+    fn value_depth(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!(
+                "profondeur maximale ({MAX_DEPTH}) dépassée à l'offset {}",
+                self.i
+            ));
+        }
         self.skip_ws();
         match self.peek() {
             None => Err("fin de document inattendue".into()),
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => self.object(depth),
+            Some(b'[') => self.array(depth),
             Some(b'"') => Ok(Json::Str(self.string()?)),
             Some(b't') => {
                 self.literal("true")?;
@@ -205,7 +224,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn object(&mut self) -> Result<Json, String> {
+    fn object(&mut self, depth: usize) -> Result<Json, String> {
         self.expect(b'{')?;
         let mut m = Vec::new();
         self.skip_ws();
@@ -218,7 +237,7 @@ impl<'a> Parser<'a> {
             let k = self.string()?;
             self.skip_ws();
             self.expect(b':')?;
-            let v = self.value()?;
+            let v = self.value_depth(depth + 1)?;
             m.push((k, v));
             self.skip_ws();
             match self.peek() {
@@ -234,7 +253,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn array(&mut self) -> Result<Json, String> {
+    fn array(&mut self, depth: usize) -> Result<Json, String> {
         self.expect(b'[')?;
         let mut a = Vec::new();
         self.skip_ws();
@@ -243,7 +262,7 @@ impl<'a> Parser<'a> {
             return Ok(Json::Arr(a));
         }
         loop {
-            a.push(self.value()?);
+            a.push(self.value_depth(depth + 1)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -341,24 +360,49 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
+    /// Nombre JSON strict (RFC 8259) : pas de zéro initial ("01"), au moins
+    /// un chiffre après '.' ("1.") et après l'exposant ("1e").
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
         }
-        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-            self.i += 1;
+        // partie entière
+        match self.peek() {
+            Some(b'0') => {
+                self.i += 1;
+                if matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    return Err(format!("zéro initial non autorisé à l'offset {start}"));
+                }
+            }
+            Some(c) if c.is_ascii_digit() => {
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            _ => return Err(format!("chiffre attendu à l'offset {}", self.i)),
         }
+        // partie décimale
         if self.peek() == Some(b'.') {
             self.i += 1;
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(format!("chiffre attendu après '.' à l'offset {}", self.i));
+            }
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                 self.i += 1;
             }
         }
+        // exposant
         if matches!(self.peek(), Some(b'e') | Some(b'E')) {
             self.i += 1;
             if matches!(self.peek(), Some(b'+') | Some(b'-')) {
                 self.i += 1;
+            }
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(format!(
+                    "chiffre attendu dans l'exposant à l'offset {}",
+                    self.i
+                ));
             }
             while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                 self.i += 1;
@@ -466,5 +510,61 @@ mod tests {
         assert_eq!(Json::parse("  {  }  ").unwrap(), Json::Obj(vec![]));
         assert_eq!(Json::parse("\t[\n]\r\n").unwrap(), Json::Arr(vec![]));
         assert_eq!(Json::parse("null").unwrap(), Json::Null);
+    }
+
+    #[test]
+    fn profondeur_imbrication_bornee() {
+        // 200 000 '[' : Err rapidement (profondeur max 128), sans crash.
+        let deep = "[".repeat(200_000);
+        assert!(Json::parse(&deep).is_err());
+        // 100 niveaux : sous la limite, le parse réussit.
+        let ok = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+        let v = Json::parse(&ok).unwrap();
+        let mut depth = 0;
+        let mut cur = &v;
+        while let Json::Arr(a) = cur {
+            depth += 1;
+            cur = &a[0];
+        }
+        assert_eq!(depth, 100);
+        // 200 niveaux : au-delà de la limite → Err.
+        let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(Json::parse(&too_deep).is_err());
+    }
+
+    #[test]
+    fn nombres_stricts() {
+        // zéros initiaux et chiffres manquants rejetés
+        assert!(Json::parse("01").is_err());
+        assert!(Json::parse("-01").is_err());
+        assert!(Json::parse("1.").is_err());
+        assert!(Json::parse("1e").is_err());
+        assert!(Json::parse("1e+").is_err());
+        assert!(Json::parse("-").is_err());
+        // cas valides
+        assert_eq!(Json::parse("0").unwrap(), Json::int(0));
+        assert_eq!(Json::parse("-0").unwrap(), Json::int(0));
+        assert_eq!(Json::parse("0.5").unwrap(), Json::num(0.5));
+        assert_eq!(Json::parse("10").unwrap(), Json::int(10));
+        assert_eq!(Json::parse("1e3").unwrap(), Json::num(1000.0));
+        assert_eq!(Json::parse("-0.5e-2").unwrap(), Json::num(-0.005));
+    }
+
+    #[test]
+    fn nan_inf_serialises_en_null() {
+        assert_eq!(Json::num(f64::NAN).to_string(), "null");
+        assert_eq!(Json::num(f64::INFINITY).to_string(), "null");
+        assert_eq!(Json::num(f64::NEG_INFINITY).to_string(), "null");
+        // un document avec null se reparse correctement
+        assert_eq!(Json::parse("null").unwrap(), Json::Null);
+    }
+
+    #[test]
+    fn caracteres_controle_echappes() {
+        // Les caractères < 0x20 sont échappés en \u00XX à la sérialisation.
+        let v = Json::str("a\u{0007}\u{001F}b");
+        assert_eq!(v.to_string(), "\"a\\u0007\\u001fb\"");
+        // roundtrip : le parse redonne la chaîne originale
+        assert_eq!(Json::parse(&v.to_string()).unwrap(), v);
     }
 }

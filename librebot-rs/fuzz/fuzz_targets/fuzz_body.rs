@@ -11,17 +11,17 @@ fuzz_target!(|data: &[u8]| {
         i += 1;
         match i % 12 {
             0 => { let _ = b.varint(); }
-            1 => { let _ = b.varlong(); }
-            2 => { let _ = b.i64(); }
-            3 => { let _ = b.f64(); }
-            4 => { let _ = b.position(); }
-            5 => { let _ = b.string(); }
-            6 => { let _ = b.count(); }
-            7 => { let _ = b.i32(); }
-            8 => { let _ = b.f32(); }
-            9 => { b.skip(7); }
-            10 => { let _ = b.take(13); }
-            _ => { let _ = b.u16(); }
+            1 => { let _ = b.u8(); }
+            2 => { let _ = b.i16(); }
+            3 => { let _ = b.u16(); }
+            4 => { let _ = b.bool(); }
+            5 => { let _ = b.i32(); }
+            6 => { let _ = b.i64(); }
+            7 => { let _ = b.f32(); }
+            8 => { let _ = b.f64(); }
+            9 => { let _ = b.position(); }
+            10 => { let _ = b.string(); }
+            _ => { let _ = b.take(13); }
         }
     }
 });
