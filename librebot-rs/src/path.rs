@@ -49,10 +49,13 @@ fn neighbors(world: &World, n: Node, mut visit: impl FnMut(Node, f64)) {
         {
             visit((x, n.1 + 1, z), 1.6);
         }
-        // Chutes jusqu'à 3 blocs.
+        // Chutes jusqu'à 3 blocs. Les cellules intermédiaires doivent être libres
+        // ET non liquides : on ne traverse pas une cascade d'eau ou de lave.
         for dy in 1..=3 {
             let y = n.1 - dy;
-            if walkable(world, x, y, z) && (y + 1..n.1).all(|yy| !world.is_solid(x, yy, z)) {
+            if walkable(world, x, y, z)
+                && (y + 1..n.1).all(|yy| !world.is_solid(x, yy, z) && !is_liquid(world, x, yy, z))
+            {
                 visit((x, y, z), 1.0 + 0.3 * dy as f64);
             }
         }
@@ -120,7 +123,9 @@ mod tests {
     use super::*;
     use crate::world::{World, MIN_Y, SECTION_COUNT};
 
-    /// Chunk minimal avec un sol plat de stone en y=MIN_Y (section 0), air ailleurs.
+    /// Chunk minimal au format réel du protocole 767 (Data Array Length VarInt
+    /// présent dans chaque conteneur paletted) : sol plat de stone en y=MIN_Y
+    /// (section 0), air ailleurs.
     fn chunk_sol_plat(cx: i32, cz: i32) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&cx.to_be_bytes());
@@ -137,16 +142,21 @@ mod tests {
                 crate::protocol::write_varint(2, &mut sections);
                 crate::protocol::write_varint(0, &mut sections);
                 crate::protocol::write_varint(1, &mut sections);
+                crate::protocol::write_varint(256, &mut sections); // Data Array Length (767)
                 for long in 0..256u32 {
                     let v: u64 = if long < 16 { 0x1111111111111111 } else { 0 };
                     sections.extend_from_slice(&v.to_be_bytes());
                 }
             } else {
+                // single air (767) : bits=0, valeur 0, Data Array Length = 0
                 sections.push(0x00);
-                crate::protocol::write_varint(0, &mut sections); // air
+                crate::protocol::write_varint(0, &mut sections);
+                crate::protocol::write_varint(0, &mut sections);
             }
+            // biome : single air (format 767)
             sections.push(0x00);
-            crate::protocol::write_varint(0, &mut sections); // biome : single air
+            crate::protocol::write_varint(0, &mut sections);
+            crate::protocol::write_varint(0, &mut sections);
         }
         crate::protocol::write_varint(sections.len() as i32, &mut body);
         body.extend_from_slice(&sections);
@@ -170,6 +180,48 @@ mod tests {
         let path = find_path(&w, (0, sol, 0), (5, sol, 0), 30_000).unwrap();
         assert_eq!(path.len(), 5, "5 blocs à plat = 5 étapes de coût 1.0");
         assert_eq!(*path.last().unwrap(), (5, sol, 0));
+    }
+
+    /// Régression : une chute de 3 blocs ne doit pas traverser une cellule
+    /// liquide intermédiaire (cascade d'eau entre deux niveaux).
+    #[test]
+    fn chute_ne_traverse_pas_l_eau() {
+        // Un seul chunk chargé : sol plat en MIN_Y, pilier de 3 blocs en x=0
+        // (toute la rangée Z), cascade d'eau en (1, MIN_Y+3, z) pour tout z.
+        let mut w = World::new();
+        w.apply_map_chunk(&chunk_sol_plat(0, 0)).unwrap();
+        let stone = crate::blocks_gen::block_state_by_name("stone").unwrap();
+        let water = crate::blocks_gen::block_state_by_name("water").unwrap();
+        for z in 0..16i32 {
+            for dy in 1..=3i32 {
+                assert!(w.set_block_state(0, MIN_Y + dy, z, stone));
+            }
+            assert!(w.set_block_state(1, MIN_Y + 3, z, water));
+        }
+        let start = (0, MIN_Y + 4, 0);
+        let goal = (3, MIN_Y + 1, 0);
+        assert!(walkable(&w, start.0, start.1, start.2));
+        assert!(walkable(&w, goal.0, goal.1, goal.2));
+        // La seule descente possible (chute de 3 en x=1) passe par l'eau :
+        // aucun chemin ne doit exister.
+        assert_eq!(
+            find_path(&w, start, goal, 30_000),
+            None,
+            "une chute ne doit pas traverser la cascade d'eau"
+        );
+        // Contrôle : sans eau, le chemin existe et emprunte bien la chute de 3
+        // (le nœud de départ est exclu du chemin retourné : on le rajoute).
+        for z in 0..16i32 {
+            assert!(w.set_block_state(1, MIN_Y + 3, z, 0)); // air
+        }
+        let chemin = find_path(&w, start, goal, 30_000).expect("chemin attendu sans eau");
+        assert_eq!(*chemin.last().unwrap(), goal);
+        let mut complet = vec![start];
+        complet.extend_from_slice(&chemin);
+        assert!(
+            complet.windows(2).any(|w2| w2[0].1 - w2[1].1 == 3),
+            "le chemin doit emprunter la chute de 3 blocs : {complet:?}"
+        );
     }
 
     #[test]

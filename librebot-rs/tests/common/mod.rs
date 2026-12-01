@@ -111,6 +111,15 @@ pub fn login_body(entity_id: i32) -> Vec<u8> {
 /// Chunk avec un sol de stone à MIN_Y (couche unique) et, si `wall_x`, un muret
 /// d'un bloc de haut à cette colonne X sur tout le Z du chunk.
 pub fn floor_chunk_body(cx: i32, cz: i32, wall_x: Option<i32>) -> Vec<u8> {
+    floor_chunk_body_at(cx, cz, wall_x, 0)
+}
+
+/// Chunk au format réel du protocole 767 (chaque conteneur paletted contient le
+/// VarInt Data Array Length entre la palette et les longs) avec un sol de stone
+/// à `MIN_Y + floor_y` (couche unique, `floor_y` = couche locale 0..15 dans la
+/// section 0) et, si `wall_x`, un muret d'un bloc de haut à cette colonne X sur
+/// tout le Z du chunk (une couche au-dessus du sol).
+pub fn floor_chunk_body_at(cx: i32, cz: i32, wall_x: Option<i32>, floor_y: i32) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&cx.to_be_bytes());
     body.extend_from_slice(&cz.to_be_bytes());
@@ -119,6 +128,8 @@ pub fn floor_chunk_body(cx: i32, cz: i32, wall_x: Option<i32>) -> Vec<u8> {
 
     let mut blob = Vec::new();
     let bits = 4u8;
+    let floor_layer = floor_y.clamp(0, 15) as u32;
+    let wall_layer = floor_layer + 1; // muret une couche au-dessus du sol
     for s in 0..24u32 {
         blob.extend_from_slice(&0u16.to_be_bytes());
         if s == 0 {
@@ -126,10 +137,12 @@ pub fn floor_chunk_body(cx: i32, cz: i32, wall_x: Option<i32>) -> Vec<u8> {
             write_varint(2, &mut blob);
             write_varint(0, &mut blob);
             write_varint(1, &mut blob);
+            write_varint(256, &mut blob); // Data Array Length (protocole 767)
             for long in 0..256u32 {
-                let v: u64 = if long < 16 {
+                let v: u64 = if (floor_layer * 16..floor_layer * 16 + 16).contains(&long) {
                     0x1111111111111111
-                } else if (16..32).contains(&long) {
+                } else if wall_layer < 16 && (wall_layer * 16..wall_layer * 16 + 16).contains(&long)
+                {
                     match wall_x {
                         Some(wx) => 1u64 << (4 * wx as u32),
                         None => 0,
@@ -140,10 +153,14 @@ pub fn floor_chunk_body(cx: i32, cz: i32, wall_x: Option<i32>) -> Vec<u8> {
                 blob.extend_from_slice(&v.to_be_bytes());
             }
         } else {
+            // single air (767) : bits=0, valeur 0, Data Array Length = 0
             blob.push(0x00);
             write_varint(0, &mut blob);
+            write_varint(0, &mut blob);
         }
+        // biome : single air (format 767)
         blob.push(0x00);
+        write_varint(0, &mut blob);
         write_varint(0, &mut blob);
     }
     write_varint(blob.len() as i32, &mut body);

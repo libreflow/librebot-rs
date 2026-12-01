@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::floor_chunk_body;
+use common::{floor_chunk_body, floor_chunk_body_at};
 use librebot_rs::protocol::{decode_varint, write_position, write_string, write_varint, Body};
 use librebot_rs::world::{World, MIN_Y};
 use librebot_rs::{nbt, path};
@@ -86,13 +86,19 @@ proptest! {
             // Contrat de find_path : le nœud de départ est EXCLU du chemin
             // (le bot y est déjà) ; le chemin finit au goal, chaque nœud est
             // traversable et chaque pas est adjacent au précédent (start inclus).
+            // Contrat réel de `neighbors` : |Δx| <= 1, |Δz| <= 1 et |Δy| <= 3
+            // (les chutes jusqu'à 3 blocs sont autorisées).
             prop_assert!(!chemin.is_empty());
             prop_assert_eq!(*chemin.last().unwrap(), goal);
             let mut prev = start;
             for n in &chemin {
                 prop_assert!(
-                    (prev.0 - n.0).abs() <= 1 && (prev.1 - n.1).abs() <= 1 && (prev.2 - n.2).abs() <= 1,
+                    (prev.0 - n.0).abs() <= 1 && (prev.2 - n.2).abs() <= 1,
                     "saut non adjacent dans le chemin : {prev:?} → {n:?}"
+                );
+                prop_assert!(
+                    (prev.1 - n.1).abs() <= 3,
+                    "dénivelé > 3 blocs dans le chemin : {prev:?} → {n:?}"
                 );
                 prop_assert!(
                     path::walkable(&w, n.0, n.1, n.2),
@@ -103,6 +109,49 @@ proptest! {
         } else {
             // Sur un sol plat dégagé, un chemin existe toujours : None = bug.
             prop_assert!(false, "aucun chemin trouvé sur sol plat vers ({dx}, {sol}, {dz})");
+        }
+    }
+
+    #[test]
+    fn chemin_en_falaise_reste_walkable(h in 1..=3i32, gx in -8..=-2i32, gz in -8..8i32) {
+        // Monde en falaise (floor_chunk_body_at avec dénivelé) : sol à MIN_Y+h
+        // pour cx >= 0, sol à MIN_Y pour cx < 0. La marche haute vers la basse
+        // n'est possible que par une chute de h <= 3 blocs.
+        let mut w = World::new();
+        for cx in -3..=3 {
+            for cz in -3..=3 {
+                let floor_y = if cx >= 0 { h } else { 0 };
+                w.apply_map_chunk(&floor_chunk_body_at(cx, cz, None, floor_y))
+                    .unwrap();
+            }
+        }
+        let start = (2i32, MIN_Y + h + 1, 0i32);
+        let goal = (gx, MIN_Y + 1, gz);
+        prop_assert!(path::walkable(&w, start.0, start.1, start.2));
+        prop_assert!(path::walkable(&w, goal.0, goal.1, goal.2));
+        // Un chemin existe toujours (chute de h <= 3 en bord de falaise) :
+        // None = bug.
+        let Some(chemin) = path::find_path(&w, start, goal, 30_000) else {
+            prop_assert!(false, "aucun chemin en falaise h={h} de {start:?} vers {goal:?}");
+            return Ok(());
+        };
+        prop_assert!(!chemin.is_empty());
+        prop_assert_eq!(*chemin.last().unwrap(), goal);
+        let mut prev = start;
+        for n in &chemin {
+            prop_assert!(
+                (prev.0 - n.0).abs() <= 1 && (prev.2 - n.2).abs() <= 1,
+                "saut non adjacent dans le chemin : {prev:?} → {n:?}"
+            );
+            prop_assert!(
+                (prev.1 - n.1).abs() <= 3,
+                "dénivelé > 3 blocs dans le chemin : {prev:?} → {n:?}"
+            );
+            prop_assert!(
+                path::walkable(&w, n.0, n.1, n.2),
+                "nœud non traversable dans le chemin en falaise : {n:?}"
+            );
+            prev = *n;
         }
     }
 }
